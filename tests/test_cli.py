@@ -17,6 +17,7 @@ from trustcheck.cli import (
     EXIT_POLICY_FAILURE,
     EXIT_UPSTREAM_FAILURE,
     ScanTarget,
+    _apply_project_config,
     _build_debug_request_hook,
     _build_scan_targets,
     _build_vulnerability_client,
@@ -30,6 +31,7 @@ from trustcheck.cli import (
     _extract_scan_requirements_from_toml,
     _format_upstream_error,
     _index_configuration_from_args,
+    _load_config_file,
     _load_scan_targets,
     _load_scan_targets_from_toml,
     _locked_versions_from_requirements,
@@ -40,10 +42,13 @@ from trustcheck.cli import (
     _read_requirements_file,
     _render_cve_json,
     _render_cve_report,
+    _render_decision_report,
+    _render_decision_scan,
     _render_scan_json,
     _render_scan_text,
     _render_text_report,
     _resolve_bool,
+    _resolve_max_workers,
     _resolve_scan_target_version,
     _resolve_scan_target_version_for_scan,
     _resolver_from_args,
@@ -65,6 +70,7 @@ from trustcheck.models import (
     CoverageSummary,
     DependencyInspection,
     DependencySummary,
+    DynamicAnalysisResult,
     FileProvenance,
     HeuristicFinding,
     MaliciousPackageAssessment,
@@ -84,7 +90,7 @@ from trustcheck.models import (
     VulnerabilitySuppression,
 )
 from trustcheck.plugins import PluginManager
-from trustcheck.policy import PolicySettings
+from trustcheck.policy import BUILTIN_POLICIES, PolicySettings
 from trustcheck.pypi import IndexBackedPackageClient, PypiClient, PypiClientError
 from trustcheck.resolver import (
     ArtifactReference,
@@ -245,10 +251,16 @@ class CliBehaviorTests(unittest.TestCase):
                 "--keyring-provider",
                 "subprocess",
                 "--allow-dependency-confusion",
+                "--allow-insecure-index",
                 "--sandbox",
                 "auto",
                 "--sandbox-image",
                 "registry.example/resolver@sha256:" + "b" * 64,
+                "--dynamic-analysis",
+                "--dynamic-python",
+                "3.13",
+                "--dynamic-image",
+                "registry.example/dynamic@sha256:" + "c" * 64,
             ]
         )
         self.assertEqual(scan_args.constraint, ["constraints.txt"])
@@ -258,10 +270,17 @@ class CliBehaviorTests(unittest.TestCase):
         self.assertEqual(scan_args.extra_index_url, ["https://pypi.org/simple"])
         self.assertEqual(scan_args.keyring_provider, "subprocess")
         self.assertTrue(scan_args.allow_dependency_confusion)
+        self.assertTrue(scan_args.allow_insecure_index)
         self.assertEqual(scan_args.sandbox, "auto")
         self.assertEqual(
             scan_args.sandbox_image,
             "registry.example/resolver@sha256:" + "b" * 64,
+        )
+        self.assertTrue(scan_args.dynamic_analysis)
+        self.assertEqual(scan_args.dynamic_python, "3.13")
+        self.assertEqual(
+            scan_args.dynamic_image,
+            "registry.example/dynamic@sha256:" + "c" * 64,
         )
         self.assertEqual(
             _target_environment_from_args(scan_args),
@@ -277,11 +296,27 @@ class CliBehaviorTests(unittest.TestCase):
             ["scan", "-f", "requirements.txt", "--no-deps"]
         )
         self.assertTrue(direct_args.no_deps)
+        worker_args = parser.parse_args(["scan", "requests", "--workers", "-1"])
+        self.assertEqual(worker_args.max_workers, -1)
 
         environment_args = parser.parse_args(
             ["environment", "--path", "one", "--path", "two"]
         )
         self.assertEqual(environment_args.path, ["one", "two"])
+        doctor_args = parser.parse_args(
+            [
+                "doctor",
+                "--format",
+                "json",
+                "--cache-dir",
+                ".cache/trustcheck",
+                "--sandbox",
+                "strict",
+            ]
+        )
+        self.assertEqual(doctor_args.command, "doctor")
+        self.assertEqual(doctor_args.format, "json")
+        self.assertEqual(doctor_args.sandbox, "strict")
         export_args = parser.parse_args(
             [
                 "inspect",
@@ -294,6 +329,20 @@ class CliBehaviorTests(unittest.TestCase):
         )
         self.assertEqual(export_args.format, "sarif")
         self.assertEqual(export_args.output_file, "report.sarif")
+
+        decision_args = parser.parse_args(
+            [
+                "inspect",
+                "demo",
+                "--summary",
+                "--source-release-provenance",
+                "--release-tag",
+                "v1.0.0",
+            ]
+        )
+        self.assertTrue(decision_args.decision)
+        self.assertTrue(decision_args.source_release_provenance)
+        self.assertEqual(decision_args.release_tag, "v1.0.0")
 
     def test_index_and_target_helpers_cover_private_source_variants(self) -> None:
         parser = build_parser()
@@ -1119,6 +1168,148 @@ class CliBehaviorTests(unittest.TestCase):
                 vulnerability_only=False,
             ),
         )
+
+    def test_verbose_report_renders_dynamic_analysis(self) -> None:
+        report = make_report()
+        report.files[0].dynamic_analysis = DynamicAnalysisResult(
+            enabled=True,
+            executed=False,
+            image="registry.example/python@sha256:" + "a" * 64,
+            error="dynamic analysis image must be pinned by a full sha256 digest",
+        )
+
+        rendered = _render_text_report(report, verbose=True)
+
+        self.assertIn("bounded install analysis:", rendered)
+        self.assertIn("warning:", rendered)
+        self.assertIn("mode: bounded-install-analysis", rendered)
+        self.assertIn("classification=not-run", rendered)
+        self.assertIn("sandbox: docker image=registry.example/python@sha256:", rendered)
+        self.assertIn("network=none user=non-root", rendered)
+        self.assertIn("limits: cpu=1 CPU, 10 CPU seconds memory=512 MiB", rendered)
+        self.assertIn("mounts: root=read-only artifact=read-only", rendered)
+        self.assertIn("result: executed=no exit_code=-", rendered)
+        self.assertIn("error: dynamic analysis image must be pinned", rendered)
+
+    def test_verbose_report_renders_native_binary_and_executed_dynamic_details(self) -> None:
+        report = make_report()
+        report.files[0].artifact = ArtifactInspection(
+            inspected=True,
+            kind="wheel",
+            native_binaries=[
+                NativeBinaryInspection(
+                    path="gridoptim/native.pyd",
+                    format="PE",
+                    architecture="x86_64",
+                    imports=["kernel32.dll", "ws2_32.dll"],
+                    signature_status="absent",
+                    entropy=7.25,
+                    embedded_payloads=["payload.zip"],
+                    parse_error="certificate table missing",
+                )
+            ],
+        )
+        report.files[0].dynamic_analysis = DynamicAnalysisResult(
+            enabled=True,
+            executed=True,
+            image=None,
+            exit_code=0,
+            error=None,
+        )
+
+        rendered = _render_text_report(report, verbose=True)
+
+        self.assertIn("native binary analysis:", rendered)
+        self.assertIn("gridoptim/native.pyd: format=PE", rendered)
+        self.assertIn("imports: kernel32.dll, ws2_32.dll", rendered)
+        self.assertIn("embedded payloads: payload.zip", rendered)
+        self.assertIn("parse note: certificate table missing", rendered)
+        self.assertIn("sandbox: docker image=- network=none user=non-root", rendered)
+        self.assertIn("classification=not-run", rendered)
+        self.assertIn("result: executed=yes exit_code=0", rendered)
+        self.assertNotIn("      error:", rendered)
+
+    def test_text_report_covers_absent_optional_detail_branches(self) -> None:
+        report = make_report()
+        report.dependency_summary.review_required_projects = []
+        report.dependency_summary.metadata_only_projects = ["metadata"]
+        report.dependency_summary.verified_projects = []
+        report.dependencies = [
+            DependencyInspection(
+                requirement="metadata==1",
+                project="metadata",
+                version="1",
+                depth=1,
+                package_url=None,
+                recommendation="metadata-only",
+            )
+        ]
+        report.release_drift.compared_to_version = "2.1.0"
+        report.release_drift.signer_drift = False
+        report.release_drift.publisher_repository_drift = False
+        report.release_drift.publisher_workflow_drift = False
+        report.release_drift.builder_drift = False
+        report.release_drift.source_commit_drift = False
+        report.release_drift.build_type_drift = False
+        report.ownership = {"roles": [{"role": "Maintainer", "user": "alice"}]}
+        report.vulnerabilities = [
+            VulnerabilityRecord(
+                id="CVE-2026-0002",
+                summary="Example vulnerability.",
+                kev=True,
+            )
+        ]
+        report.files[0].sha256 = None
+        report.files[0].observed_sha256 = None
+        report.files[0].publisher_identities = []
+        report.files[0].slsa_provenance = [SlsaProvenance(source_repository="repo")]
+        report.files[0].artifact = ArtifactInspection(
+            inspected=True,
+            kind="wheel",
+            native_binaries=[
+                NativeBinaryInspection(
+                    path="gridoptim/native.so",
+                    format="ELF",
+                    signature_status="absent",
+                )
+            ],
+        )
+        report.risk_flags = [
+            RiskFlag(
+                code="manual_review",
+                severity="medium",
+                message="Review manually.",
+            )
+        ]
+
+        rendered = _render_text_report(report, verbose=True)
+
+        self.assertIn("metadata-only dependencies: metadata", rendered)
+        self.assertIn("release drift baseline: 2.1.0", rendered)
+        self.assertIn("Maintainer: alice", rendered)
+        self.assertIn("kev=yes", rendered)
+        self.assertIn("SLSA provenance:", rendered)
+        self.assertIn("gridoptim/native.so: format=ELF", rendered)
+
+        report.malicious_package = MaliciousPackageAssessment(
+            score=1,
+            level="low",
+            findings=[
+                HeuristicFinding(
+                    code="demo",
+                    category="demo",
+                    severity="low",
+                    confidence="low",
+                    score=1,
+                    message="demo",
+                    evidence=["detail"],
+                )
+            ],
+        )
+        compact = _render_text_report(report, verbose=False)
+
+        self.assertIn("malicious-package heuristic indicators:", compact)
+        self.assertNotIn("evidence: detail", compact)
 
     def test_resolve_scan_target_version_variants(self) -> None:
         class FakeClient:
@@ -2062,8 +2253,12 @@ class CliBehaviorTests(unittest.TestCase):
                 with_deps=True,
                 with_transitive_deps=True,
                 inspect_artifacts=True,
+                dynamic_analysis=True,
+                dynamic_python="3.13",
+                dynamic_image="registry.example/dynamic@sha256:" + "d" * 64,
                 extra=["security"],
                 group=["test"],
+                scan_profile="full",
                 constraint=[str(constraint)],
                 strict=True,
                 policy="strict",
@@ -2084,14 +2279,32 @@ class CliBehaviorTests(unittest.TestCase):
                 abi=["cp312"],
                 offline=True,
                 advisory_snapshot=[str(snapshot)],
+                max_advisory_age=12,
+                advisory_snapshot_identity="https://github.com/org/repo/.github/workflows/snap.yml",
+                advisory_snapshot_issuer="https://token.actions.githubusercontent.com",
+                allow_unsigned_advisory_snapshot=True,
             )
 
             command = _post_fix_reproduction_command(source, args)
 
         self.assertEqual(command[:4], ("trustcheck", "scan", "-f", str(source)))
         self.assertIn("--with-osv", command)
+        self.assertIn("--full", command)
+        self.assertIn("--dynamic-analysis", command)
+        self.assertIn("--dynamic-python", command)
+        self.assertIn("3.13", command)
+        self.assertIn("--dynamic-image", command)
         self.assertIn("--fail-on-vulnerability", command)
         self.assertIn("--python-version", command)
+        self.assertIn("--max-advisory-age", command)
+        self.assertIn("--advisory-snapshot-identity", command)
+        self.assertIn("--advisory-snapshot-issuer", command)
+        self.assertIn("--allow-unsigned-advisory-snapshot", command)
+        standard_args = SimpleNamespace(scan_profile="standard")
+        self.assertIn(
+            "--standard",
+            _post_fix_reproduction_command(source, standard_args),
+        )
         for removed in (
             "--with-deps",
             "--with-transitive-deps",
@@ -2594,7 +2807,7 @@ class CliBehaviorTests(unittest.TestCase):
                 build_type="https://slsa.dev/container-based-build/v1",
                 workflow_path=".github/workflows/release.yml",
                 workflow_ref="refs/tags/v2.2.0",
-                action_references=["actions/checkout@v6"],
+                action_references=["actions/checkout@v7"],
                 issues=[
                     ProvenanceIssue(
                         code="unpinned_action",
@@ -2671,7 +2884,7 @@ class CliBehaviorTests(unittest.TestCase):
         self.assertIn("embedded payloads:", stdout.getvalue())
         self.assertIn("parse note:", stdout.getvalue())
         self.assertIn("SLSA provenance:", stdout.getvalue())
-        self.assertIn("actions/checkout@v6", stdout.getvalue())
+        self.assertIn("actions/checkout@v7", stdout.getvalue())
         self.assertIn("issue: [medium] unpinned_action", stdout.getvalue())
         self.assertIn("vulnerabilities:", stdout.getvalue())
         self.assertIn("cvss=9.1", stdout.getvalue())
@@ -2690,6 +2903,129 @@ class CliBehaviorTests(unittest.TestCase):
         self.assertEqual(exit_code, EXIT_OK)
         self.assertNotIn("files:", stdout.getvalue())
         self.assertNotIn("sha256:", stdout.getvalue())
+
+    def test_decision_report_prints_only_operator_fields(self) -> None:
+        report = make_report()
+        report.policy.passed = False
+        report.policy.violations = [
+            PolicyViolation(
+                code="verified_provenance_required",
+                severity="high",
+                message="Policy requires verified provenance.",
+            )
+        ]
+
+        rendered = _render_decision_report(report)
+
+        self.assertIn("decision: fail", rendered)
+        self.assertIn("affected package: gridoptim 2.2.0", rendered)
+        self.assertIn("blocking reason: verified_provenance_required", rendered)
+        self.assertIn("recommended action:", rendered)
+        self.assertIn("evidence links:", rendered)
+        self.assertNotIn("diagnostics:", rendered)
+
+    def test_decision_scan_covers_failures_empty_and_selected_reports(self) -> None:
+        empty = _render_decision_scan("requirements.txt", [], failures=[])
+        self.assertIn("decision: pass", empty)
+        self.assertIn("affected package: none", empty)
+
+        failed = _render_decision_scan(
+            "requirements.txt",
+            [],
+            failures=[{"requirement": "broken", "message": "parse failed"}],
+        )
+        self.assertIn("decision: fail", failed)
+        self.assertIn("affected package: broken", failed)
+        self.assertIn("recommended action: Fix the target", failed)
+
+        passing = _render_decision_scan(
+            "requirements.txt",
+            [make_report()],
+            failures=[],
+        )
+        self.assertIn("decision: pass", passing)
+        self.assertIn("affected package: gridoptim 2.2.0", passing)
+
+        failing_report = make_report()
+        failing_report.project = "blocked"
+        failing_report.policy.passed = False
+        failing_report.risk_flags = [
+            RiskFlag(
+                code="high_risk",
+                severity="high",
+                message="High risk.",
+            )
+        ]
+        selected = _render_decision_scan(
+            "requirements.txt",
+            [make_report(), failing_report],
+            failures=[],
+        )
+        self.assertIn("decision: fail", selected)
+        self.assertIn("affected package: blocked 2.2.0", selected)
+        self.assertNotIn("affected package: gridoptim 2.2.0", selected)
+
+    def test_decision_report_covers_link_and_action_variants(self) -> None:
+        no_links = TrustReport(
+            project="nolinks",
+            version="1",
+            summary=None,
+            package_url=None,
+        )
+        self.assertIn("  - none", _render_decision_report(no_links))
+
+        vulnerable = TrustReport(
+            project="vulnerable",
+            version="1",
+            summary=None,
+            package_url=None,
+            vulnerabilities=[
+                VulnerabilityRecord(
+                    id="CVE-2026-0001",
+                    summary="Example vulnerability.",
+                )
+            ],
+        )
+        vulnerability_rendered = _render_decision_report(vulnerable)
+        self.assertIn("blocking reason: CVE-2026-0001", vulnerability_rendered)
+        self.assertIn("Upgrade to a fixed version", vulnerability_rendered)
+
+        expected_repo = make_report()
+        expected_repo.risk_flags = [
+            RiskFlag(
+                code="expected_repository_mismatch",
+                severity="high",
+                message="Repository mismatch.",
+            )
+        ]
+        self.assertIn(
+            "Verify the publisher source",
+            _render_decision_report(expected_repo),
+        )
+
+        provenance = make_report()
+        provenance.risk_flags = [
+            RiskFlag(
+                code="provenance_missing",
+                severity="high",
+                message="No provenance.",
+            )
+        ]
+        self.assertIn(
+            "Require verified provenance",
+            _render_decision_report(provenance),
+        )
+
+        review = TrustReport(
+            project="review",
+            version="1",
+            summary=None,
+            package_url=None,
+            recommendation="review-required",
+        )
+        review_rendered = _render_decision_report(review)
+        self.assertIn("recommendation=review-required", review_rendered)
+        self.assertIn("Require verified provenance", review_rendered)
 
     def test_cli_strict_mode_fails_on_missing_verification(self) -> None:
         report = make_report()
@@ -2755,6 +3091,28 @@ class CliBehaviorTests(unittest.TestCase):
         self.assertEqual(exit_code, EXIT_OK)
         self.assertIn("policy: strict (pass)", stdout.getvalue())
 
+    def test_builtin_policy_bundles_are_available_from_cli(self) -> None:
+        parser = build_parser()
+        for name in (
+            "startup",
+            "regulated",
+            "enterprise-private-index",
+            "release-gate",
+            "open-source-maintainer",
+        ):
+            with self.subTest(name=name):
+                self.assertIn(name, BUILTIN_POLICIES)
+                args = parser.parse_args(["inspect", "gridoptim", "--policy", name])
+                self.assertEqual(args.policy, name)
+
+        self.assertEqual(
+            BUILTIN_POLICIES["release-gate"].require_verified_provenance,
+            "all",
+        )
+        self.assertTrue(
+            BUILTIN_POLICIES["enterprise-private-index"].require_expected_repository_match
+        )
+
     def test_cli_enforces_trusted_publisher_organization(self) -> None:
         stdout = io.StringIO()
         report = make_report()
@@ -2798,6 +3156,232 @@ class CliBehaviorTests(unittest.TestCase):
                 exit_code = main(["inspect", "gridoptim", "--config-file", str(config_path)])
 
         self.assertEqual(exit_code, EXIT_OK)
+
+    def test_discovers_standalone_toml_before_pyproject(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "pyproject.toml").write_text(
+                "[tool.trustcheck]\npolicy = \"default\"\n",
+                encoding="utf-8",
+            )
+            (root / ".trustcheck.toml").write_text(
+                "policy = \"strict\"\n"
+                "with_osv = true\n"
+                "[network]\n"
+                "timeout = 4.5\n",
+                encoding="utf-8",
+            )
+            with patch("trustcheck.cli.Path.cwd", return_value=root):
+                payload = _load_config_file(None)
+
+        self.assertEqual(payload["policy"], "strict")
+        self.assertEqual(payload["with_osv"], True)
+        self.assertEqual(payload["network"], {"timeout": 4.5})
+
+    def test_loads_tool_trustcheck_from_explicit_pyproject(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "pyproject.toml"
+            path.write_text(
+                "[project]\nname = \"example\"\n"
+            "[tool.trustcheck]\n"
+            "policy = \"strict\"\n"
+            "with_kev = true\n"
+            "scan_profile = \"standard\"\n"
+            "artifact_scope = \"target\"\n",
+                encoding="utf-8",
+            )
+            payload = _load_config_file(str(path))
+
+        self.assertEqual(
+            payload,
+            {
+                "policy": "strict",
+                "with_kev": True,
+                "scan_profile": "standard",
+                "artifact_scope": "target",
+            },
+        )
+
+    def test_config_loader_covers_discovery_and_format_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with patch("trustcheck.cli.Path.cwd", return_value=root):
+                self.assertEqual(_load_config_file(None), {})
+
+            missing_table = root / "pyproject.toml"
+            missing_table.write_text("[project]\nname = \"example\"\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "does not contain"):
+                _load_config_file(str(missing_table))
+            with patch("trustcheck.cli.Path.cwd", return_value=root):
+                self.assertEqual(_load_config_file(None), {})
+
+            wrapped = root / "wrapped.toml"
+            wrapped.write_text(
+                "[tool.trustcheck]\npolicy = \"strict\"\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(_load_config_file(str(wrapped)), {"policy": "strict"})
+
+            invalid_suffix = root / "config.yaml"
+            invalid_suffix.write_text("policy: strict\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, r"\.json or \.toml"):
+                _load_config_file(str(invalid_suffix))
+
+            invalid_toml_shape = root / "invalid.toml"
+            invalid_toml_shape.write_text("policy = \"strict\"\n", encoding="utf-8")
+            with patch("trustcheck.cli.tomllib.load", return_value=[]):
+                with self.assertRaisesRegex(ValueError, "configuration table"):
+                    _load_config_file(str(invalid_toml_shape))
+
+    def test_invalid_project_config_returns_data_error_without_network(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / ".trustcheck.toml"
+            config.write_text("unknown_setting = true\n", encoding="utf-8")
+            stderr = io.StringIO()
+
+            with redirect_stderr(stderr):
+                exit_code = main(
+                    ["inspect", "gridoptim", "--config-file", str(config)]
+                )
+
+        self.assertEqual(exit_code, EXIT_DATA_ERROR)
+        self.assertIn("invalid configuration", stderr.getvalue())
+        self.assertIn("unknown_setting", stderr.getvalue())
+
+    def test_project_config_precedence_is_cli_then_environment_then_file(self) -> None:
+        parser = build_parser()
+        configured = {
+            "policy": "default",
+            "with_osv": True,
+            "with_kev": True,
+            "scan_profile": "fast",
+            "artifact_scope": "all",
+            "dynamic_analysis": True,
+            "dynamic_python": "3.11",
+            "dynamic_image": "registry.example/file@sha256:" + "a" * 64,
+        }
+        args = parser.parse_args(["scan", "requests"])
+        args._explicit_config_fields = set()
+        with patch.dict(
+            "os.environ",
+            {
+                "TRUSTCHECK_POLICY": "strict",
+                "TRUSTCHECK_WITH_OSV": "false",
+                "TRUSTCHECK_WITH_KEV": "false",
+                "TRUSTCHECK_SCAN_PROFILE": "full",
+                "TRUSTCHECK_ARTIFACT_SCOPE": "sdist",
+                "TRUSTCHECK_DYNAMIC_ANALYSIS": "false",
+                "TRUSTCHECK_DYNAMIC_PYTHON": "3.13",
+                "TRUSTCHECK_DYNAMIC_IMAGE": "registry.example/env@sha256:" + "b" * 64,
+            },
+        ):
+            _apply_project_config(args, configured)
+
+        self.assertEqual(args.policy, "strict")
+        self.assertFalse(args.with_osv)
+        self.assertFalse(args.with_kev)
+        self.assertEqual(args.scan_profile, "full")
+        self.assertEqual(args.artifact_scope, "sdist")
+        self.assertFalse(args.dynamic_analysis)
+        self.assertEqual(args.dynamic_python, "3.13")
+        self.assertEqual(args.dynamic_image, "registry.example/env@sha256:" + "b" * 64)
+
+        cli_args = parser.parse_args(
+            [
+                "scan",
+                "requests",
+                "--policy",
+                "default",
+                "--with-osv",
+                "--with-kev",
+                "--standard",
+                "--artifact-scope",
+                "target",
+                "--dynamic-analysis",
+                "--dynamic-python",
+                "3.14",
+                "--dynamic-image",
+                "registry.example/cli@sha256:" + "c" * 64,
+            ]
+        )
+        cli_args._explicit_config_fields = {
+            "policy",
+            "with_osv",
+            "with_kev",
+            "scan_profile",
+            "artifact_scope",
+            "dynamic_analysis",
+            "dynamic_python",
+            "dynamic_image",
+        }
+        with patch.dict(
+            "os.environ",
+            {
+                "TRUSTCHECK_POLICY": "strict",
+                "TRUSTCHECK_WITH_OSV": "false",
+                "TRUSTCHECK_WITH_KEV": "false",
+                "TRUSTCHECK_SCAN_PROFILE": "full",
+                "TRUSTCHECK_ARTIFACT_SCOPE": "all",
+                "TRUSTCHECK_DYNAMIC_ANALYSIS": "false",
+                "TRUSTCHECK_DYNAMIC_PYTHON": "3.13",
+                "TRUSTCHECK_DYNAMIC_IMAGE": "registry.example/env@sha256:" + "b" * 64,
+            },
+        ):
+            _apply_project_config(cli_args, configured)
+
+        self.assertEqual(cli_args.policy, "default")
+        self.assertTrue(cli_args.with_osv)
+        self.assertTrue(cli_args.with_kev)
+        self.assertEqual(cli_args.scan_profile, "standard")
+        self.assertEqual(cli_args.artifact_scope, "target")
+        self.assertTrue(cli_args.dynamic_analysis)
+        self.assertEqual(cli_args.dynamic_python, "3.14")
+        self.assertEqual(cli_args.dynamic_image, "registry.example/cli@sha256:" + "c" * 64)
+
+    def test_project_config_accepts_fix_test_commands(self) -> None:
+        args = build_parser().parse_args(["scan", "-f", "requirements.txt"])
+        args._explicit_config_fields = set()
+
+        _apply_project_config(
+            args,
+            {"fix": {"test_commands": ["pytest -q", "python -m compileall src"]}},
+        )
+
+        self.assertEqual(
+            args.fix_test_commands,
+            ["pytest -q", "python -m compileall src"],
+        )
+        with self.assertRaisesRegex(ValueError, "fix.test_commands"):
+            _apply_project_config(args, {"fix": {"test_commands": [""]}})
+        with self.assertRaisesRegex(ValueError, "unknown fix"):
+            _apply_project_config(args, {"fix": {"commands": []}})
+
+    def test_workers_minus_one_uses_all_available_cores(self) -> None:
+        args = SimpleNamespace(max_workers=-1)
+
+        with patch("trustcheck.cli._available_worker_count", return_value=12):
+            self.assertEqual(_resolve_max_workers(args, {}), 12)
+
+        with patch.dict("os.environ", {"TRUSTCHECK_MAX_WORKERS": "-1"}, clear=True):
+            with patch("trustcheck.cli._available_worker_count", return_value=6):
+                self.assertEqual(
+                    _resolve_max_workers(SimpleNamespace(max_workers=None), {}),
+                    6,
+                )
+
+    def test_project_config_rejects_invalid_boolean_environment_value(self) -> None:
+        args = build_parser().parse_args(["scan", "requests"])
+        args._explicit_config_fields = set()
+
+        with patch.dict("os.environ", {"TRUSTCHECK_WITH_OSV": "sometimes"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "TRUSTCHECK_WITH_OSV must be one of"):
+                _apply_project_config(args, {})
+
+        with patch.dict("os.environ", {}, clear=True):
+            with self.assertRaisesRegex(ValueError, "project config value must be a boolean"):
+                _apply_project_config(args, {"with_osv": 1})
+            with self.assertRaisesRegex(ValueError, "must be one of"):
+                _apply_project_config(args, {"policy": "almost-strict"})
 
     def test_cli_env_overrides_network_settings(self) -> None:
         def fake_inspect_package(*args, **kwargs):

@@ -99,7 +99,16 @@ with ambient Sigstore identity; unsigned compatibility requires the explicit
 `PluginManager` discovers entry points only when explicitly enabled. It routes
 advisory sources, index clients, artifact analyzers, policy rules, and
 renderers through the public protocol types listed above. Plugin API version
-`1` requires deterministic return values and thread-safe plugin instances.
+`1` requires deterministic return values, thread-safe plugin instances, and
+declared Trustcheck model or primitive result types. When the resource-bounded
+worker is enabled, plugin IPC is versioned JSON bytes; the parent reconstructs
+trusted models and rejects unknown fields or arbitrary custom result objects.
+Trusted plugin loading also requires a signed statement bound to the installed
+distribution version, RECORD digest, canonical installed-content digest,
+dependencies, capabilities, configuration schema hash, and an external trust
+root: either a trusted key fingerprint or an installed-content digest allowlist.
+The runtime API remains version `1`; signed plugin manifests and statements use
+format version `2`.
 
 See [Performance and extensibility](performance-extensibility.md) for entry
 point group names and registration examples.
@@ -128,8 +137,9 @@ sarif = render_export(
 ```
 
 `render_export` accepts `sarif`, `cyclonedx-json`, `cyclonedx-xml`,
-`spdx-json`, `openvex`, or `markdown`. `ExportPackage.artifacts` can carry
-lockfile `ArtifactReference` records so multi-algorithm hashes are retained.
+`cyclonedx-1.7-json`, `cyclonedx-1.7-xml`, `spdx-json`, `spdx-3-json`,
+`openvex`, or `markdown`. `ExportPackage.artifacts` can carry lockfile
+`ArtifactReference` records so multi-algorithm hashes are retained.
 
 ## Malicious-package heuristics
 
@@ -179,6 +189,9 @@ print(resolution.versions)
 ```
 
 The resolver invokes pip with `--dry-run --ignore-installed --report -`.
+It starts pip through the supported subprocess CLI, `python -m pip`, using the
+configured `python_executable`; it does not import unsupported `pip._internal`
+modules.
 Cross-target resolution adds `--only-binary :all:` because source builds cannot
 be performed correctly for a foreign target. `sandbox_mode` accepts `off`,
 `warn`, `auto`, `container`, `bubblewrap`, and `strict`; the default is `auto`.
@@ -189,11 +202,11 @@ as `resolution.sandbox_mode` and `resolution.sandbox_warnings`.
 `bwrap`. `auto` prefers Bubblewrap, then a container, then strict wheel-only
 resolution. Strict mode rejects requirement forms that can directly execute
 source metadata hooks, tells pip to use isolated configuration and wheels
-only, and denies pip child-process creation so transitive backend or VCS
-commands fail closed. Container and Bubblewrap execution stages only resolver
-inputs and referenced local dependencies instead of mounting the project
-workspace. `container_image` overrides the built-in image and must contain a
-full `@sha256:` digest.
+only, and loads a temporary `sitecustomize.py` audit guard through a minimal
+`PYTHONPATH` so transitive backend or VCS commands fail closed. Container and
+Bubblewrap execution stages only resolver inputs and referenced local
+dependencies instead of mounting the project workspace. `container_image`
+overrides the built-in image and must contain a full `@sha256:` digest.
 
 ## Installed distributions
 
@@ -301,10 +314,11 @@ print(json.dumps(payload, indent=2))
 Use `inspect_package(project, version=None, expected_repository=None, client=None,
 progress_callback=None, include_dependencies=False,
 include_transitive_dependencies=False, include_osv=False,
-inspect_artifacts=False, osv_client=None, vulnerability_client=None,
+inspect_artifacts=False, dynamic_analysis=False, dynamic_analysis_image=None,
+dynamic_analysis_python="3.12", osv_client=None, vulnerability_client=None,
 locked_versions=None, resolver=None, target_environment=None,
-complete_locked_versions=False, expected_artifacts=())` to collect evidence
-and build a `TrustReport`.
+complete_locked_versions=False, expected_artifacts=())` to collect evidence and
+build a `TrustReport`.
 
 In most applications, you only need to provide:
 
@@ -317,6 +331,11 @@ In most applications, you only need to provide:
 - optionally `vulnerability_client=VulnerabilityIntelligenceClient(...)` to
   merge multiple advisory and enrichment providers
 - optionally `inspect_artifacts=True` to statically inspect downloaded wheels and sdists
+- optionally `dynamic_analysis=True` to run bounded install analysis in a
+  digest-pinned analyzer image; set `dynamic_analysis_python="3.13"` for a
+  configured profile or `dynamic_analysis_image="image@sha256:..."` for an
+  explicit analyzer image. Profiles without a recorded digest-pinned analyzer
+  image fail as unsupported rather than falling back to a generic Python image.
 - optionally `trusted_projects=("internal-sdk",)` to extend the typosquatting
   reference set
 - optionally `dependency_confusion_indexes=(...)` to attach a resolver-observed
@@ -333,7 +352,10 @@ When dependency inspection is requested without `locked_versions`,
 `PipResolver(indexes=IndexConfiguration(...))` supports primary and extra
 PEP 503/691 indexes, keyring provider selection, source attribution, and
 dependency-confusion detection. Cross-index collisions raise
-`ResolutionError` unless `allow_dependency_confusion=True`.
+`ResolutionError` unless `allow_dependency_confusion=True`. Dependency-confusion
+findings expose an `evidence` tuple with resolver terminology, available
+versions per index, and hash or metadata mismatches when the configured index
+client can observe them.
 
 `load_lockfile(path, extras=(), groups=(), environment=None)` returns a
 `LockfileResolution` containing exact `LockedPackage` entries and retained

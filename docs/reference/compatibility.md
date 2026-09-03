@@ -16,6 +16,11 @@ The following interfaces are supported across compatible releases:
 - the machine-readable `report.policy` evaluation block
 - the meaning of `schema_version`, `JSON_SCHEMA_ID`, and `get_json_schema()`
 
+The current machine-readable report schema is `1.12.0`
+(`urn:trustcheck:report:1.12.0`). Schema identifiers are immutable: a report
+with a given `schema_version` must continue to validate against the exact JSON
+Schema document advertised by the matching `JSON_SCHEMA_ID`.
+
 ## Best-effort fields
 
 These fields are useful, but may vary with upstream data or wording changes:
@@ -59,3 +64,29 @@ When a breaking JSON or Python API change is necessary, `trustcheck` will:
 - `trustcheck.get_json_schema()`
 
 Everything else under `trustcheck.*` should be treated as internal implementation detail and may change between minor releases.
+
+## GitHub Action Artifacts
+
+The TrustCheck Package Scanner Action asks the CLI for JSON internally so step
+outputs can remain structured, then uploads one report artifact in the selected
+format. The default format is text, so the derived default artifact path is
+`trustcheck-report.txt`.
+
+The switch from always uploading a JSON report artifact to format-specific
+artifact paths is a documented minor-version behavior change. Workflows that
+parse the artifact as JSON should set either:
+
+```yaml
+with:
+  format: json
+```
+
+or an explicit JSON path:
+
+```yaml
+with:
+  report-path: trustcheck-report.json
+```
+
+The `policy-passed`, `recommendation`, and `report-path` outputs remain the
+stable compatibility surface for downstream workflow steps.

@@ -1,114 +1,144 @@
 name: Benchmarks
 
 on:
-  pull_request:
-  push:
-    branches:
-      - main
-    paths-ignore:
-      - README.md
-      - benchmarks/results/latest.json
   workflow_dispatch:
   schedule:
-    - cron: "17 4 * * 1"
+    - cron: "23 4 * * 1"
+  workflow_run:
+    workflows: ["Release"]
+    types: [completed]
 
 permissions:
-  contents: write
-  pull-requests: write
+  actions: read
+  contents: read
 
 concurrency:
-  group: benchmark-results
+  group: benchmarks-${{ github.event_name == 'workflow_run' && github.event.workflow_run.head_sha || github.ref }}
   cancel-in-progress: false
 
 jobs:
   pip-audit-comparison:
-    if: github.actor != 'github-actions[bot]'
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+      - name: Download release metadata
+        if: github.event_name == 'workflow_run'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
-          persist-credentials: ${{ github.event_name != 'pull_request' }}
-      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6
+          name: release-metadata-${{ github.event.workflow_run.head_sha }}
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          path: release-metadata
+
+      - name: Resolve benchmark target
+        id: benchmark_target
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          WORKFLOW_RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          DEFAULT_REF: ${{ github.ref_name }}
+          DEFAULT_SHA: ${{ github.sha }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_run" ]; then
+            metadata="release-metadata/release-metadata.json"
+            if [ ! -s "$metadata" ]; then
+              echo "Release metadata from the triggering workflow run was not found." >&2
+              exit 1
+            fi
+            RELEASE_TAG="$(jq -r '.tag // empty' "$metadata")"
+            RELEASE_SHA="$(jq -r '.sha // empty' "$metadata")"
+            if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "Release-triggered benchmarks require a semantic release tag, got '${RELEASE_TAG}'." >&2
+              exit 1
+            fi
+            if [ -z "$RELEASE_SHA" ]; then
+              echo "Release-triggered benchmarks require the release workflow head SHA." >&2
+              exit 1
+            fi
+            if [ "$RELEASE_SHA" != "$WORKFLOW_RUN_SHA" ]; then
+              echo "Release metadata SHA ${RELEASE_SHA} did not match workflow run SHA ${WORKFLOW_RUN_SHA}." >&2
+              exit 1
+            fi
+            target_ref="$RELEASE_SHA"
+            benchmark_kind="release"
+            artifact_suffix="${RELEASE_TAG}-${RELEASE_SHA}"
+            release_tag="$RELEASE_TAG"
+          else
+            target_ref="$DEFAULT_SHA"
+            benchmark_kind="default-branch"
+            artifact_suffix="${DEFAULT_REF}-${DEFAULT_SHA}"
+            release_tag=""
+          fi
+          artifact_suffix="${artifact_suffix//\//-}"
+          echo "ref=$target_ref" >> "$GITHUB_OUTPUT"
+          echo "kind=$benchmark_kind" >> "$GITHUB_OUTPUT"
+          echo "artifact_suffix=$artifact_suffix" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
+          echo "result_file=benchmark-${artifact_suffix}.json" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ steps.benchmark_target.outputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
           cache: pip
-      - run: python -m pip install . pip-audit==2.10.1 psutil
-      - name: Verify published benchmark signature
+      - name: Install locked benchmark environment
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes --requirement requirements/ci.lock
+          python -m pip install --disable-pip-version-check --no-build-isolation --no-deps .
+          python -m pip check
+      - name: Run benchmark
+        env:
+          BENCHMARK_RESULT: ${{ steps.benchmark_target.outputs.result_file }}
         run: >-
-          python scripts/benchmark_signature.py
-          benchmarks/results/latest.json
-          --signature benchmarks/results/latest.json.sig
-          --public-key benchmarks/results/benchmark-public-key.pem
-      - run: >-
           python benchmarks/benchmark_against_pip_audit.py
           --warmups 1
           --iterations 5
           --evidence-iterations 5
-          --output benchmarks/results/latest.json
-      - run: >-
-          python scripts/update_benchmark_table.py
-          benchmarks/results/latest.json
-          --readme README.md
-      - name: Sign benchmark result
-        if: github.event_name != 'pull_request'
+          --output benchmarks/results/${BENCHMARK_RESULT}
+      - name: Record benchmark provenance
         env:
-          BENCHMARK_SIGNING_KEY_PEM: ${{ secrets.BENCHMARK_SIGNING_KEY_PEM }}
-        run: >-
-          python scripts/benchmark_signature.py
-          benchmarks/results/latest.json
-          --signature benchmarks/results/latest.json.sig
-          --private-key-env BENCHMARK_SIGNING_KEY_PEM
-      - name: Verify generated benchmark signature
-        if: github.event_name != 'pull_request'
-        run: >-
-          python scripts/benchmark_signature.py
-          benchmarks/results/latest.json
-          --signature benchmarks/results/latest.json.sig
-          --public-key benchmarks/results/benchmark-public-key.pem
+          BENCHMARK_KIND: ${{ steps.benchmark_target.outputs.kind }}
+          BENCHMARK_RESULT: ${{ steps.benchmark_target.outputs.result_file }}
+          BENCHMARK_SHA: ${{ steps.benchmark_target.outputs.ref }}
+          RELEASE_TAG: ${{ steps.benchmark_target.outputs.release_tag }}
+        run: |
+          {
+            echo "## Benchmark provenance"
+            echo
+            echo "- Kind: \`${BENCHMARK_KIND}\`"
+            echo "- Commit: \`${BENCHMARK_SHA}\`"
+            if [ -n "$RELEASE_TAG" ]; then
+              echo "- Release tag: \`${RELEASE_TAG}\`"
+            fi
+            echo "- Package version: \`$(python -m trustcheck --version)\`"
+            echo "- Configuration: warmups=1 iterations=5 evidence-iterations=5"
+            echo "- Result: \`benchmarks/results/${BENCHMARK_RESULT}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Present benchmark results
+        shell: bash
+        env:
+          BENCHMARK_RESULT: ${{ steps.benchmark_target.outputs.result_file }}
+        run: |
+          python scripts/update_benchmark_table.py \
+            "benchmarks/results/${BENCHMARK_RESULT}" \
+            --readme README.md
+          python - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          from pathlib import Path
+
+          start_marker = "<!-- trustcheck-benchmark:start -->"
+          end_marker = "<!-- trustcheck-benchmark:end -->"
+          readme = Path("README.md").read_text(encoding="utf-8")
+          start = readme.index(start_marker) + len(start_marker)
+          end = readme.index(end_marker, start)
+          print(readme[start:end].strip())
+          PY
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          name: trustcheck-pip-audit-benchmark-${{ github.sha }}
-          path: |
-            benchmarks/results/latest.json
-            benchmarks/results/latest.json.sig
-            benchmarks/results/benchmark-public-key.pem
+          name: trustcheck-pip-audit-benchmark-${{ steps.benchmark_target.outputs.artifact_suffix }}
+          path: benchmarks/results/${{ steps.benchmark_target.outputs.result_file }}
           if-no-files-found: error
           retention-days: 90
-      - name: Open benchmark result pull request
-        if: github.event_name != 'pull_request'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add README.md benchmarks/results/latest.json benchmarks/results/latest.json.sig
-          if git diff --cached --quiet; then
-            echo "Benchmark table is already up to date."
-          else
-            branch="automation/benchmark-results"
-            git fetch --no-tags origin "+refs/heads/${branch}:refs/remotes/origin/${branch}" || true
-            git switch -c "$branch"
-            git commit -m "Update benchmark results"
-            git push --force-with-lease origin "HEAD:refs/heads/${branch}"
-
-            title="Update benchmark results"
-            body="Automated benchmark results generated from commit ${GITHUB_SHA}."
-            pr_number="$(
-              gh pr list \
-                --base main \
-                --head "$branch" \
-                --state open \
-                --json number \
-                --jq '.[0].number'
-            )"
-            if [[ -n "$pr_number" ]]; then
-              gh pr edit "$pr_number" --title "$title" --body "$body"
-            else
-              gh pr create \
-                --base main \
-                --head "$branch" \
-                --title "$title" \
-                --body "$body"
-            fi
-          fi

@@ -2,12 +2,13 @@
 
 ## Bounded concurrency
 
-`--max-workers N` bounds target scans, artifact downloads, provenance requests,
+`--workers N` bounds target scans, artifact downloads, provenance requests,
 static archive checks, advisory providers, OSV advisory fetches, and enrichment
-work. The default is `8`; accepted values are `1` through `64`.
+work. The default is `8`; accepted values are `1` through `64`, or `-1` for all
+available CPU cores.
 
 ```bash
-trustcheck scan -f requirements.txt --with-osv --max-workers 8
+trustcheck scan -f requirements.txt --with-osv --workers 8
 ```
 
 Results remain in resolved-input order even when workers finish out of order.
@@ -22,7 +23,7 @@ speeding up these operations, so Trustcheck uses bounded CPU threads instead.
 
 The same setting is available as `TRUSTCHECK_MAX_WORKERS`,
 `performance.max_workers` in the JSON config file, and the GitHub Action
-`max-workers` input.
+`workers` input.
 
 ## Artifact scope
 
@@ -108,11 +109,67 @@ advisory options, and enabled plugins. Stale or mismatched state fails closed.
 
 ## Plugins
 
-Plugins are disabled by default and require an explicit allowlist. Signed
-`trustcheck-plugin.json` manifests bind the name, kind, entry point, and API
-version. Trustcheck verifies the signature and optional signer-fingerprint
-allowlist before importing code in a spawned, resource-bounded worker.
-Execution status, timing, and isolation are included in report diagnostics.
+!!! warning "Experimental"
+
+    Third-party Trustcheck plugins remain explicitly opt-in. Keep plugin
+    loading disabled unless the plugin distribution and installed-code digest
+    are explicitly approved through a trusted key or digest allowlist.
+
+Plugins are disabled by default and require an explicit allowlist. Trusted
+plugin execution requires a signed `trustcheck-plugin.json` statement that
+binds the name, kind, entry point, API version, plugin protocol version,
+distribution name and version, canonical RECORD digest, canonical installed
+content digest, declared dependencies, declared capabilities, and
+configuration schema digest. Trustcheck verifies the
+signature, installed files against wheel `RECORD`, and a configured external
+trust root before importing code in a spawned, resource-bounded worker.
+Self-signed plugin metadata alone is rejected. Execution status, timing, and
+whether the resource-bounded worker was used are included in report
+diagnostics.
+
+Before importing plugin code, the resource-bounded worker redirects bytecode
+lookup to a new private empty cache, disables bytecode writes, and invalidates
+import caches. Adjacent pip-generated `__pycache__` files are therefore not a
+source-bypass for signed plugins. `isolate = false` loads plugins in the main
+interpreter and cannot provide the same source-binding guarantee.
+
+The worker is a plugin integrity and IPC boundary, not a complete operating system sandbox.
+A trusted plugin still runs Python code with the worker
+process's filesystem, network, and subprocess permissions unless the host
+environment applies additional controls. Do not treat declared plugin
+capabilities as enforced resource policy; Trustcheck rejects filesystem,
+network, and subprocess capability claims until those permissions can be
+mapped to real isolation. A future hardened mode should use OS controls such
+as Bubblewrap on Linux, a locked container fallback, capability-specific
+filesystem mounts, network disabled unless explicitly permitted, subprocess
+restrictions, and platform-specific warnings where equivalent isolation is not
+available.
+
+Worker IPC uses plugin protocol version `1` over
+`multiprocessing.Pipe.send_bytes()` and `recv_bytes()`. The parent and worker
+exchange UTF-8 JSON bytes only; plugin-controlled Python objects are never
+received with `Pipe.recv()` or unpickled in the parent process. Responses use
+this envelope:
+
+```json
+{
+  "plugin_protocol_version": "1",
+  "request_id": "request-id",
+  "ok": true,
+  "result": {}
+}
+```
+
+The parent validates the envelope, protocol version, request id, JSON shape,
+message byte size, nested depth, list and mapping length, and string length.
+The worker returns plain data, and the parent reconstructs only trusted
+Trustcheck models: vulnerability records, artifact findings, policy
+violations, index projects and files, dependency-confusion findings, byte
+payloads, and plugin errors. Unknown fields and unsupported return types fail
+closed. The packaged schemas are
+`trustcheck/plugin_schemas/plugin-statement-2.json`,
+`trustcheck/plugin_schemas/plugin-ipc-request-1.json` and
+`trustcheck/plugin_schemas/plugin-ipc-response-1.json`.
 
 ```bash
 trustcheck scan -f requirements.txt \
@@ -140,24 +197,114 @@ company-policy = "company_trustcheck:CompanyPolicy"
 
 Plugin objects declare a stable `name`. Configuration is a JSON object keyed
 by that name. Plugin API version `1` uses the public protocols exported by
-`trustcheck`. The distribution includes `trustcheck-plugin.json`:
+`trustcheck`; resource-bounded workers reject arbitrary custom result objects.
+The distribution includes `trustcheck-plugin.json`:
 
 ```json
 {
-  "schema": "urn:trustcheck:plugin-manifest:1",
+  "schema": "urn:trustcheck:plugin-manifest:2",
   "manifest": {
+    "schema": "urn:trustcheck:plugin-statement:2",
     "name": "company-policy",
     "kind": "policy",
     "entry_point": "company_trustcheck:CompanyPolicy",
-    "api_version": "1"
+    "api_version": "1",
+    "distribution": "company-trustcheck-policy",
+    "distribution_version": "1.2.3",
+    "wheel_sha256": "64 lowercase hex characters",
+    "record_sha256": "64 lowercase hex characters",
+    "configuration_schema_sha256": "64 lowercase hex characters",
+    "protocol_version": "1",
+    "capabilities": ["evaluate"],
+    "dependencies": []
   },
   "public_key": "-----BEGIN PUBLIC KEY-----...",
-  "signature": "base64-rsa-pkcs1v15-sha256"
+  "signature": "base64-rsa-pkcs1v15-sha256",
+  "configuration_schema": {
+    "type": "object",
+    "additionalProperties": false
+  }
 }
 ```
 
 The signature covers canonical compact JSON for `manifest` with sorted keys.
-Exceptions, timeouts, signature failures, and contract violations fail closed.
+The statement file itself and `RECORD` are metadata and are excluded from the
+canonical installed-content digest; every other signed file must have a
+matching sha256 `RECORD` entry. Trustcheck canonicalizes `RECORD` before
+digesting it so row order, pip-generated `__pycache__` bytecode rows, and
+installer metadata such as `INSTALLER`, `REQUESTED`, and `direct_url.json` do
+not make a correctly signed wheel unverifiable after a real pip install.
+Modifying plugin code, dependencies, the canonical `RECORD` rows, the declared
+configuration schema, or declared capabilities fails closed. Wheels declaring
+`console_scripts` or `gui_scripts` are rejected by the manifest signing command
+until installer-generated script paths can be bound portably across platforms.
+The earlier `requires_network`, `requires_filesystem`, and
+`requires_subprocess` statement fields are rejected until Trustcheck has
+enforcement that can turn those declarations into real sandbox policy.
+
+Use the plugin-manifest helper to create and validate v2 metadata instead of
+hand-building the digests:
+
+```bash
+trustcheck plugin-manifest init dist/company_policy-1.2.3-py3-none-any.whl
+trustcheck plugin-manifest sign dist/company_policy-1.2.3-py3-none-any.whl \
+  --key plugin-signing-key.pem
+trustcheck plugin-manifest verify dist/company_policy-1.2.3-py3-none-any.whl
+trustcheck plugin-manifest fingerprint plugin-signing-key.pub.pem
+```
+
+`sign` rewrites the wheel `RECORD` so the `trustcheck-plugin.json` entry is
+unhashed, computes the final installed-content and `RECORD` digests, signs the
+canonical statement with RSA-PKCS1v15-SHA256, inserts the envelope, and
+revalidates the resulting wheel with the same verifier used at plugin load
+time.
+
+### Plugin Manifest Migration
+
+Plugin API version `1` remains the runtime method contract for plugin objects.
+The signed manifest and statement formats are version `2` because they bind
+additional security-critical data: distribution identity, distribution version,
+canonical RECORD digest, canonical installed-content digest, configuration
+schema digest, IPC protocol version, capabilities, and dependencies.
+
+Legacy manifest v1 files that only identify the name, kind, entry point, and
+API version are rejected with a migration error. Regenerate
+`trustcheck-plugin.json` with the v2 statement fields and re-sign it with an
+approved key before enabling the plugin.
+
+Configure one trust-policy mode in `_trustcheck`:
+
+| Mode | Required trust root |
+| --- | --- |
+| `trusted-key` | `trusted_signers`: SHA-256 fingerprints of approved public keys |
+| `allowlisted-digest` | `trusted_wheel_sha256`: canonical installed-content digests |
+| `organization-policy` | Any configured `trusted_signers` or `trusted_wheel_sha256` root |
+| `disabled` | Disables signed-plugin enforcement only when `require_signed=false` |
+
+Plugin statements may not claim `sigstore_identity` or `sigstore_issuer`.
+Sigstore identity trust is intentionally unsupported until Trustcheck verifies
+a real Sigstore bundle or attestation, including the certificate chain, Fulcio
+root, transparency-log inclusion where applicable, certificate identity, OIDC
+issuer, artifact or installed-content digest, and transparency-log inclusion proof
+before considering the identity verified.
+
+Example plugin configuration:
+
+```json
+{
+  "_trustcheck": {
+    "allowlist": ["policy:company-policy"],
+    "trust_policy_mode": "trusted-key",
+    "trusted_signers": [
+      "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    ]
+  },
+  "company-policy": {}
+}
+```
+
+Exceptions, timeouts, signature failures, trust-root failures, and contract
+violations fail closed.
 
 The GitHub Action exposes `enable-plugins`, `plugins`, and `plugin-config`.
 The workflow must install plugin distributions before invoking the composite

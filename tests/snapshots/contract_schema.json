@@ -443,6 +443,331 @@
       "title": "DependencySummaryPayload",
       "type": "object"
     },
+    "DynamicAnalysisEvidencePayload": {
+      "additionalProperties": false,
+      "properties": {
+        "attempted_network_connections": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Attempted Network Connections",
+          "type": "array"
+        },
+        "child_processes": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Child Processes",
+          "type": "array"
+        },
+        "credential_path_accesses": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Credential Path Accesses",
+          "type": "array"
+        },
+        "environment_accesses": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Environment Accesses",
+          "type": "array"
+        },
+        "executable_paths": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Executable Paths",
+          "type": "array"
+        },
+        "files_created": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Files Created",
+          "type": "array"
+        },
+        "files_modified": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Files Modified",
+          "type": "array"
+        },
+        "persistence_attempts": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Persistence Attempts",
+          "type": "array"
+        },
+        "subprocess_arguments": {
+          "items": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title": "Subprocess Arguments",
+          "type": "array"
+        },
+        "writes_outside_expected_locations": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Writes Outside Expected Locations",
+          "type": "array"
+        }
+      },
+      "title": "DynamicAnalysisEvidencePayload",
+      "type": "object"
+    },
+    "DynamicAnalysisPhasePayload": {
+      "additionalProperties": false,
+      "properties": {
+        "classification": {
+          "default": "inconclusive",
+          "title": "Classification",
+          "type": "string"
+        },
+        "error": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Error"
+        },
+        "exit_code": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Exit Code"
+        },
+        "failure_type": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Failure Type"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "status": {
+          "default": "pending",
+          "title": "Status",
+          "type": "string"
+        },
+        "stderr": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Stderr",
+          "type": "array"
+        },
+        "stdout": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Stdout",
+          "type": "array"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "DynamicAnalysisPhasePayload",
+      "type": "object"
+    },
+    "DynamicAnalysisResultPayload": {
+      "additionalProperties": false,
+      "properties": {
+        "artifact_mount": {
+          "default": "read-only",
+          "title": "Artifact Mount",
+          "type": "string"
+        },
+        "classification": {
+          "default": "not-run",
+          "title": "Classification",
+          "type": "string"
+        },
+        "command": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Command",
+          "type": "array"
+        },
+        "cpu_limit": {
+          "default": "1 CPU, 10 CPU seconds",
+          "title": "Cpu Limit",
+          "type": "string"
+        },
+        "enabled": {
+          "default": false,
+          "title": "Enabled",
+          "type": "boolean"
+        },
+        "error": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Error"
+        },
+        "evidence": {
+          "$ref": "#/$defs/DynamicAnalysisEvidencePayload"
+        },
+        "executed": {
+          "default": false,
+          "title": "Executed",
+          "type": "boolean"
+        },
+        "exit_code": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Exit Code"
+        },
+        "failure_type": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Failure Type"
+        },
+        "image": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Image"
+        },
+        "memory_limit": {
+          "default": "512 MiB",
+          "title": "Memory Limit",
+          "type": "string"
+        },
+        "mode": {
+          "default": "bounded-install-analysis",
+          "title": "Mode",
+          "type": "string"
+        },
+        "mode_label": {
+          "default": "sandboxed installation probe",
+          "title": "Mode Label",
+          "type": "string"
+        },
+        "network": {
+          "default": "none",
+          "title": "Network",
+          "type": "string"
+        },
+        "phases": {
+          "items": {
+            "$ref": "#/$defs/DynamicAnalysisPhasePayload"
+          },
+          "title": "Phases",
+          "type": "array"
+        },
+        "pids_limit": {
+          "default": 128,
+          "title": "Pids Limit",
+          "type": "integer"
+        },
+        "python_version": {
+          "default": "3.12",
+          "title": "Python Version",
+          "type": "string"
+        },
+        "root_filesystem": {
+          "default": "read-only",
+          "title": "Root Filesystem",
+          "type": "string"
+        },
+        "sandbox": {
+          "default": "docker",
+          "title": "Sandbox",
+          "type": "string"
+        },
+        "stderr": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Stderr",
+          "type": "array"
+        },
+        "stdout": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Stdout",
+          "type": "array"
+        },
+        "temp_filesystem": {
+          "default": "private tmpfs",
+          "title": "Temp Filesystem",
+          "type": "string"
+        },
+        "timeout_seconds": {
+          "default": 30.0,
+          "title": "Timeout Seconds",
+          "type": "number"
+        },
+        "user": {
+          "default": "non-root",
+          "title": "User",
+          "type": "string"
+        },
+        "warning": {
+          "default": "Bounded install analysis executes untrusted package build and install hooks in a disposable container. It is never enabled by default and does not prove that unobserved behavior is safe.",
+          "title": "Warning",
+          "type": "string"
+        }
+      },
+      "title": "DynamicAnalysisResultPayload",
+      "type": "object"
+    },
     "FileProvenancePayload": {
       "additionalProperties": false,
       "properties": {
@@ -453,6 +778,9 @@
           "default": 0,
           "title": "Attestation Count",
           "type": "integer"
+        },
+        "dynamic_analysis": {
+          "$ref": "#/$defs/DynamicAnalysisResultPayload"
         },
         "error": {
           "anyOf": [
@@ -559,6 +887,7 @@
           "type": "string"
         },
         "confidence": {
+          "description": "Rule-author-assigned confidence label. This is not yet calibrated against a published malicious-package evaluation corpus.",
           "title": "Confidence",
           "type": "string"
         },
@@ -568,6 +897,19 @@
           },
           "title": "Evidence",
           "type": "array"
+        },
+        "false_positive_rate": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Estimated false-positive prior from rule metadata. This field is not an empirically measured false-positive rate until a matching calibration corpus and benchmark metrics are published.",
+          "title": "False Positive Rate"
         },
         "heuristic": {
           "default": true,
@@ -590,8 +932,18 @@
           "title": "Message",
           "type": "string"
         },
+        "rule_version": {
+          "default": "1.0",
+          "title": "Rule Version",
+          "type": "string"
+        },
         "score": {
           "title": "Score",
+          "type": "integer"
+        },
+        "score_threshold": {
+          "default": 1,
+          "title": "Score Threshold",
           "type": "integer"
         },
         "severity": {
@@ -635,10 +987,24 @@
           "title": "Level",
           "type": "string"
         },
+        "rule_thresholds": {
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "title": "Rule Thresholds",
+          "type": "object"
+        },
         "score": {
           "default": 0,
           "title": "Score",
           "type": "integer"
+        },
+        "score_thresholds": {
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "title": "Score Thresholds",
+          "type": "object"
         },
         "trusted_name_count": {
           "default": 0,
@@ -816,6 +1182,20 @@
           "default": "none",
           "title": "Fail On Severity",
           "type": "string"
+        },
+        "malicious_package_thresholds": {
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "title": "Malicious Package Thresholds",
+          "type": "object"
+        },
+        "malicious_rule_thresholds": {
+          "additionalProperties": {
+            "type": "integer"
+          },
+          "title": "Malicious Rule Thresholds",
+          "type": "object"
         },
         "passed": {
           "default": true,
@@ -2095,7 +2475,7 @@
       "type": "object"
     }
   },
-  "$id": "urn:trustcheck:report:1.10.0",
+  "$id": "urn:trustcheck:report:1.12.0",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
   "properties": {
@@ -2103,8 +2483,8 @@
       "$ref": "#/$defs/TrustReportPayload"
     },
     "schema_version": {
-      "const": "1.10.0",
-      "default": "1.10.0",
+      "const": "1.12.0",
+      "default": "1.12.0",
       "title": "Schema Version",
       "type": "string"
     }

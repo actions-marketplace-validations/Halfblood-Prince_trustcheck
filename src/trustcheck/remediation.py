@@ -9,402 +9,91 @@ import re
 import shutil
 import subprocess  # nosec B404
 import tempfile
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass, field
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Final, Literal
 
 import tomlkit
 from packaging.requirements import InvalidRequirement, Requirement
 from packaging.specifiers import SpecifierSet
-from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 from tomlkit.items import AoT, Array, InlineTable, Table
 
 from .lockfiles import is_supported_lockfile, load_lockfile, load_pip_tools_lock
 from .models import TrustReport, VulnerabilityRecord
-from .resolver import ArtifactReference, Resolution, ResolutionError, ResolvedDistribution
-
-REMEDIATION_SCHEMA_VERSION: Final = "1.2.0"
-REMEDIATION_SCHEMA_ID: Final = (
-    f"urn:trustcheck:remediation:{REMEDIATION_SCHEMA_VERSION}"
+from .remediation_models import (
+    REMEDIATION_SCHEMA_ID as REMEDIATION_SCHEMA_ID,
 )
-
-RemediationStatus = Literal[
-    "not-needed",
-    "planned",
-    "validated",
-    "applied",
-    "pull-request-created",
-    "blocked",
-    "failed",
-]
-ResolveCandidate = Callable[[Sequence[str]], Resolution]
-ScanCandidate = Callable[[Resolution], Mapping[str, TrustReport]]
-CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
-
-
-def _key(name: str) -> str:
-    return str(canonicalize_name(name))
-
-
-class RemediationError(RuntimeError):
-    """Raised when a remediation cannot be prepared or applied safely."""
-
-
-@dataclass(frozen=True, slots=True)
-class RemediationUpgrade:
-    project: str
-    from_version: str
-    to_version: str
-    advisory_ids: tuple[str, ...] = ()
-    direct: bool = False
-    reason: str = ""
-    compatibility_confidence: str = "medium"
-    breaking_change_warning: str | None = None
-    changelog_url: str | None = None
-    transitive_explanation: str | None = None
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "project": self.project,
-            "from_version": self.from_version,
-            "to_version": self.to_version,
-            "advisory_ids": list(self.advisory_ids),
-            "direct": self.direct,
-            "reason": self.reason,
-            "compatibility_confidence": self.compatibility_confidence,
-            "breaking_change_warning": self.breaking_change_warning,
-            "changelog_url": self.changelog_url,
-            "transitive_explanation": self.transitive_explanation,
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class BlockedFix:
-    project: str
-    version: str
-    advisory_ids: tuple[str, ...]
-    reason: str
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "project": self.project,
-            "version": self.version,
-            "advisory_ids": list(self.advisory_ids),
-            "reason": self.reason,
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class SemanticEdit:
-    path: str
-    project: str
-    from_version: str
-    to_version: str
-    kind: str
-
-    def to_dict(self) -> dict[str, str]:
-        return asdict(self)
-
-
-@dataclass(frozen=True, slots=True)
-class FilePatch:
-    path: str
-    before_sha256: str
-    after_sha256: str
-    diff: str
-    edits: tuple[SemanticEdit, ...] = ()
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "path": self.path,
-            "before_sha256": self.before_sha256,
-            "after_sha256": self.after_sha256,
-            "diff": self.diff,
-            "edits": [edit.to_dict() for edit in self.edits],
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class DependencyGraphNode:
-    project: str
-    normalized_name: str
-    version: str
-    requested: bool = False
-    source_type: str = "index"
-    editable: bool = False
-    vcs: str | None = None
-    vcs_commit: str | None = None
-    index_url: str | None = None
-    source_url: str | None = None
-    requirements: tuple[str, ...] = ()
-    artifacts: tuple[dict[str, object], ...] = ()
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "project": self.project,
-            "normalized_name": self.normalized_name,
-            "version": self.version,
-            "requested": self.requested,
-            "source_type": self.source_type,
-            "editable": self.editable,
-            "vcs": self.vcs,
-            "vcs_commit": self.vcs_commit,
-            "index_url": self.index_url,
-            "source_url": self.source_url,
-            "requirements": list(self.requirements),
-            "artifacts": list(self.artifacts),
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class DependencyGraphEdge:
-    parent: str
-    child: str
-    requirement: str
-    marker: str | None = None
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "parent": self.parent,
-            "child": self.child,
-            "requirement": self.requirement,
-            "marker": self.marker,
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class DependencyGraph:
-    packages: tuple[DependencyGraphNode, ...]
-    edges: tuple[DependencyGraphEdge, ...]
-    sha256: str
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "sha256": self.sha256,
-            "package_count": len(self.packages),
-            "edge_count": len(self.edges),
-            "packages": [package.to_dict() for package in self.packages],
-            "edges": [edge.to_dict() for edge in self.edges],
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class AdvisoryRemoval:
-    project: str
-    from_version: str
-    to_version: str
-    advisory_ids: tuple[str, ...]
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "project": self.project,
-            "from_version": self.from_version,
-            "to_version": self.to_version,
-            "advisory_ids": list(self.advisory_ids),
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class LockfileHashValidation:
-    path: str
-    format: str
-    applicable: bool
-    package_count: int = 0
-    artifact_count: int = 0
-    hashed_artifact_count: int = 0
-    valid: bool = True
-    errors: tuple[str, ...] = ()
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "path": self.path,
-            "format": self.format,
-            "applicable": self.applicable,
-            "package_count": self.package_count,
-            "artifact_count": self.artifact_count,
-            "hashed_artifact_count": self.hashed_artifact_count,
-            "valid": self.valid,
-            "errors": list(self.errors),
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class RemediationValidation:
-    resolution_passed: bool = False
-    rescan_passed: bool = False
-    targeted_advisories_removed: bool = False
-    no_new_vulnerabilities: bool = False
-    no_new_policy_violations: bool = False
-    index_provenance_preserved: bool = False
-    policy_passed: bool = False
-    errors: tuple[str, ...] = ()
-
-    @property
-    def accepted(self) -> bool:
-        return all(
-            (
-                self.resolution_passed,
-                self.rescan_passed,
-                self.targeted_advisories_removed,
-                self.no_new_vulnerabilities,
-                self.no_new_policy_violations,
-                self.index_provenance_preserved,
-            )
-        ) and not self.errors
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "resolution_passed": self.resolution_passed,
-            "rescan_passed": self.rescan_passed,
-            "targeted_advisories_removed": self.targeted_advisories_removed,
-            "no_new_vulnerabilities": self.no_new_vulnerabilities,
-            "no_new_policy_violations": self.no_new_policy_violations,
-            "index_provenance_preserved": self.index_provenance_preserved,
-            "policy_passed": self.policy_passed,
-            "accepted": self.accepted,
-            "errors": list(self.errors),
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class PostFixResult:
-    command: tuple[str, ...]
-    reproduced_resolution: bool
-    dependency_graph_sha256: str
-    reports_sha256: str
-    validation: RemediationValidation
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "command": list(self.command),
-            "reproduced_resolution": self.reproduced_resolution,
-            "dependency_graph_sha256": self.dependency_graph_sha256,
-            "reports_sha256": self.reports_sha256,
-            "validation": self.validation.to_dict(),
-        }
-
-
-@dataclass(frozen=True, slots=True)
-class PullRequestResult:
-    created: bool = False
-    url: str | None = None
-    branch: str | None = None
-    worktree: str | None = None
-    error: str | None = None
-
-    def to_dict(self) -> dict[str, object]:
-        return asdict(self)
-
-
-@dataclass(slots=True)
-class RemediationPlan:
-    source: str
-    status: RemediationStatus = "planned"
-    minimal: bool = False
-    attempts: int = 0
-    max_attempts: int = 256
-    upgrades: list[RemediationUpgrade] = field(default_factory=list)
-    blocked: list[BlockedFix] = field(default_factory=list)
-    planned_edits: list[SemanticEdit] = field(default_factory=list)
-    patches: list[FilePatch] = field(default_factory=list)
-    commands: list[list[str]] = field(default_factory=list)
-    before_graph: DependencyGraph | None = None
-    after_graph: DependencyGraph | None = None
-    advisory_ids_removed: list[AdvisoryRemoval] = field(default_factory=list)
-    lockfile_hash_validation: list[LockfileHashValidation] = field(default_factory=list)
-    post_fix_result: PostFixResult | None = None
-    validation: RemediationValidation = field(default_factory=RemediationValidation)
-    pull_request: PullRequestResult | None = None
-    message: str = ""
-    minimal_secure_upgrade_proof: dict[str, object] = field(default_factory=dict)
-    candidate_resolution: Resolution | None = field(default=None, repr=False)
-
-    def to_dict(self) -> dict[str, object]:
-        return {
-            "$schema": REMEDIATION_SCHEMA_ID,
-            "schema_version": REMEDIATION_SCHEMA_VERSION,
-            "source": self.source,
-            "status": self.status,
-            "minimal": self.minimal,
-            "attempts": self.attempts,
-            "max_attempts": self.max_attempts,
-            "upgrades": [upgrade.to_dict() for upgrade in self.upgrades],
-            "blocked": [blocked.to_dict() for blocked in self.blocked],
-            "planned_edits": [edit.to_dict() for edit in self.planned_edits],
-            "patches": [patch.to_dict() for patch in self.patches],
-            "commands": self.commands,
-            "dependency_graphs": {
-                "before": (
-                    self.before_graph.to_dict()
-                    if self.before_graph is not None
-                    else None
-                ),
-                "after": (
-                    self.after_graph.to_dict()
-                    if self.after_graph is not None
-                    else None
-                ),
-            },
-            "advisory_ids_removed": [
-                item.to_dict() for item in self.advisory_ids_removed
-            ],
-            "lockfile_hash_validation": [
-                item.to_dict() for item in self.lockfile_hash_validation
-            ],
-            "post_fix_result": (
-                self.post_fix_result.to_dict()
-                if self.post_fix_result is not None
-                else None
-            ),
-            "validation": self.validation.to_dict(),
-            "pull_request": (
-                self.pull_request.to_dict()
-                if self.pull_request is not None
-                else None
-            ),
-            "message": self.message,
-            "minimal_secure_upgrade_proof": self.minimal_secure_upgrade_proof,
-        }
-
-    def write_json(self, path: str | Path) -> None:
-        output = Path(path)
-        output.parent.mkdir(parents=True, exist_ok=True)
-        output.write_text(
-            json.dumps(self.to_dict(), indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
-
-
-@dataclass(frozen=True, slots=True)
-class RemediationTarget:
-    distribution: ResolvedDistribution
-    report: TrustReport
-    source_type: str = "index"
-
-
-@dataclass(slots=True)
-class PreparedRemediation:
-    plan: RemediationPlan
-    root: Path
-    source_root: Path
-    changed_files: dict[Path, bytes] = field(default_factory=dict)
-    _temporary_directory: tempfile.TemporaryDirectory[str] | None = field(
-        default=None,
-        repr=False,
-    )
-
-    def close(self) -> None:
-        if self._temporary_directory is not None:
-            self._temporary_directory.cleanup()
-            self._temporary_directory = None
-
-    def __enter__(self) -> PreparedRemediation:
-        return self
-
-    def __exit__(self, *_args: object) -> None:
-        self.close()
+from .remediation_models import (
+    REMEDIATION_SCHEMA_VERSION as REMEDIATION_SCHEMA_VERSION,
+)
+from .remediation_models import (
+    AdvisoryRemoval as AdvisoryRemoval,
+)
+from .remediation_models import (
+    BlockedFix as BlockedFix,
+)
+from .remediation_models import (
+    CommandRunner as CommandRunner,
+)
+from .remediation_models import (
+    CommandValidationResult as CommandValidationResult,
+)
+from .remediation_models import (
+    DependencyGraph as DependencyGraph,
+)
+from .remediation_models import (
+    DependencyGraphEdge as DependencyGraphEdge,
+)
+from .remediation_models import (
+    DependencyGraphNode as DependencyGraphNode,
+)
+from .remediation_models import (
+    FilePatch as FilePatch,
+)
+from .remediation_models import (
+    LockfileHashValidation as LockfileHashValidation,
+)
+from .remediation_models import (
+    PostFixResult as PostFixResult,
+)
+from .remediation_models import (
+    PreparedRemediation as PreparedRemediation,
+)
+from .remediation_models import (
+    PullRequestResult as PullRequestResult,
+)
+from .remediation_models import (
+    RemediationError as RemediationError,
+)
+from .remediation_models import (
+    RemediationPlan as RemediationPlan,
+)
+from .remediation_models import (
+    RemediationStatus as RemediationStatus,
+)
+from .remediation_models import (
+    RemediationTarget as RemediationTarget,
+)
+from .remediation_models import (
+    RemediationUpgrade as RemediationUpgrade,
+)
+from .remediation_models import (
+    RemediationValidation as RemediationValidation,
+)
+from .remediation_models import (
+    ResolveCandidate as ResolveCandidate,
+)
+from .remediation_models import (
+    ScanCandidate as ScanCandidate,
+)
+from .remediation_models import (
+    SemanticEdit as SemanticEdit,
+)
+from .remediation_models import (
+    _key,
+)
+from .remediation_render import render_remediation_text as render_remediation_text
+from .resolver import ArtifactReference, Resolution, ResolutionError, ResolvedDistribution
 
 
 def plan_remediation(
@@ -444,15 +133,22 @@ def plan_remediation(
 
     candidates: dict[str, tuple[Version, ...]] = {}
     advisory_ids: dict[str, tuple[str, ...]] = {}
+    target_reasons: dict[str, tuple[str, ...]] = {}
     for name, report in normalized_reports.items():
         distribution = distributions.get(name)
         if distribution is None:
             continue
         active = _active_fixable_vulnerabilities(report.vulnerabilities)
-        if not active:
+        policy_failed = not report.policy.passed
+        if not active and not policy_failed:
             continue
         ids = tuple(sorted({_primary_identifier(item) for item in active}))
         advisory_ids[name] = ids
+        target_reasons[name] = _remediation_target_reasons(
+            active,
+            policy_failed=policy_failed,
+            report=report,
+        )
         immutable_reason = _immutable_reason(
             distribution,
             source_types.get(name, "index"),
@@ -467,21 +163,33 @@ def plan_remediation(
                 )
             )
             continue
-        fixed_versions = _secure_fixed_versions(
-            active,
-            current=distribution.version,
-            available=available_versions.get(name, ()),
-        )
+        if active:
+            fixed_versions = _secure_fixed_versions(
+                active,
+                current=distribution.version,
+                available=available_versions.get(name, ()),
+            )
+        else:
+            fixed_versions = _policy_candidate_versions(
+                distribution.version,
+                available_versions.get(name, ()),
+            )
         if not fixed_versions:
+            reason = (
+                "no higher registry release was available to re-check against "
+                "the selected policy"
+                if policy_failed and not active
+                else (
+                    "the advisory providers did not supply a valid non-downgrade "
+                    "fixed release"
+                )
+            )
             plan.blocked.append(
                 BlockedFix(
                     project=distribution.name,
                     version=distribution.version,
                     advisory_ids=ids,
-                    reason=(
-                        "the advisory providers did not supply a valid non-downgrade "
-                        "fixed release"
-                    ),
+                    reason=reason,
                 )
             )
             continue
@@ -541,6 +249,7 @@ def plan_remediation(
         ]
     ] = []
     exhausted = False
+    last_rejection: str | None = None
 
     for relaxed_count in range(len(unchanged) + 1):
         level_complete = True
@@ -548,11 +257,15 @@ def plan_remediation(
             *(candidates[name] for name in vulnerable_names)
         ):
             selected = dict(zip(vulnerable_names, selected_versions, strict=True))
-            adjusted_roots = _requirements_for_candidate(
-                root_requirements,
-                selected,
-                allow_constraint_changes=allow_constraint_changes,
-            )
+            try:
+                adjusted_roots = _requirements_for_candidate(
+                    root_requirements,
+                    selected,
+                    allow_constraint_changes=allow_constraint_changes,
+                )
+            except RemediationError as exc:
+                last_rejection = _truncate_detail(str(exc))
+                continue
             for relaxed in itertools.combinations(unchanged, relaxed_count):
                 if plan.attempts >= max_attempts:
                     exhausted = True
@@ -576,9 +289,11 @@ def plan_remediation(
                         baseline,
                         resolution,
                     ):
+                        last_rejection = "candidate selected a yanked release"
                         continue
                     candidate_reports = scan(resolution)
-                except (ResolutionError, RemediationError, ValueError):
+                except (ResolutionError, RemediationError, ValueError) as exc:
+                    last_rejection = _truncate_detail(str(exc))
                     continue
                 validation = validate_candidate(
                     baseline=baseline,
@@ -590,6 +305,7 @@ def plan_remediation(
                     baseline_violations=baseline_violations,
                 )
                 if not validation.accepted:
+                    last_rejection = _truncate_detail("; ".join(validation.errors))
                     continue
                 objective = _candidate_objective(
                     baseline,
@@ -622,6 +338,18 @@ def plan_remediation(
     if not successful:
         plan.status = "blocked"
         plan.message = "no constraint-compatible secure resolution was found"
+        plan.blocked.extend(
+            BlockedFix(
+                project=distributions[name].name,
+                version=distributions[name].version,
+                advisory_ids=advisory_ids.get(name, ()),
+                reason=(
+                    "no candidate satisfied the existing dependency constraints"
+                    + (f": {last_rejection}" if last_rejection else "")
+                ),
+            )
+            for name in vulnerable_names
+        )
         return plan
 
     successful.sort(key=lambda item: item[0])
@@ -638,8 +366,8 @@ def plan_remediation(
             advisory_ids=advisory_ids[name],
             direct=name in root_names,
             reason=(
-                "lowest constraint-compatible release that removes all active "
-                "fixable advisories in the selected environment"
+                "lowest constraint-compatible release that "
+                + " and ".join(target_reasons.get(name, ("satisfies remediation targets",)))
             ),
             compatibility_confidence=_compatibility_confidence(
                 distributions[name].version,
@@ -750,6 +478,35 @@ def _changelog_url(report: TrustReport | None) -> str | None:
     return f"{github}/releases" if github else None
 
 
+def _remediation_target_reasons(
+    vulnerabilities: Sequence[VulnerabilityRecord],
+    *,
+    policy_failed: bool,
+    report: TrustReport,
+) -> tuple[str, ...]:
+    reasons: list[str] = []
+    if vulnerabilities:
+        count = len(vulnerabilities)
+        noun = "advisory" if count == 1 else "advisories"
+        reasons.append(f"removes {count} active fixable {noun}")
+    if policy_failed:
+        codes = sorted(
+            {
+                violation.code
+                for violation in report.policy.violations
+                if violation.code
+            }
+        )
+        if codes:
+            reasons.append(
+                "passes selected policy checks currently failing: "
+                + ", ".join(codes)
+            )
+        else:
+            reasons.append("passes selected policy checks")
+    return tuple(reasons)
+
+
 def _transitive_explanation(project: str, resolution: Resolution) -> str:
     parents: list[str] = []
     for distribution in resolution.distributions:
@@ -799,7 +556,6 @@ def validate_candidate(
             errors.append(
                 f"{name} remains affected by {', '.join(remaining)}"
             )
-
     baseline_vulnerabilities = baseline_vulnerabilities or _vulnerability_identifiers(
         baseline_reports
     )
@@ -830,6 +586,20 @@ def validate_candidate(
     if not provenance_preserved:
         errors.append("candidate changes one or more package index origins")
 
+    policy_passed = all(
+        report.policy.passed for report in normalized_candidate_reports.values()
+    )
+    if not policy_passed:
+        failed = sorted(
+            report.project
+            for report in normalized_candidate_reports.values()
+            if not report.policy.passed
+        )
+        errors.append(
+            "candidate does not pass selected policy checks"
+            + (": " + ", ".join(failed) if failed else "")
+        )
+
     return RemediationValidation(
         resolution_passed=bool(candidate.distributions),
         rescan_passed=bool(normalized_candidate_reports),
@@ -837,9 +607,7 @@ def validate_candidate(
         no_new_vulnerabilities=not new_vulnerabilities,
         no_new_policy_violations=not new_violations,
         index_provenance_preserved=provenance_preserved,
-        policy_passed=all(
-            report.policy.passed for report in normalized_candidate_reports.values()
-        ),
+        policy_passed=policy_passed,
         errors=tuple(errors),
     )
 
@@ -1049,6 +817,48 @@ def apply_prepared_remediation(prepared: PreparedRemediation) -> None:
     prepared.plan.message = "validated remediation was applied atomically"
 
 
+def write_remediation_patch(
+    plan: RemediationPlan,
+    path: str | Path,
+) -> Path:
+    if not plan.patches:
+        raise RemediationError("no remediation patch is available to write")
+    requested = Path(path).resolve()
+    requested.parent.mkdir(parents=True, exist_ok=True)
+    content = "".join(
+        patch.diff if patch.diff.endswith("\n") else patch.diff + "\n"
+        for patch in plan.patches
+    )
+    output = _available_patch_path(requested, content)
+    output.write_text(content, encoding="utf-8", newline="")
+    plan.patch_path = str(output)
+    return output
+
+
+def _available_patch_path(requested: Path, content: str) -> Path:
+    if not requested.exists():
+        return requested
+    try:
+        if requested.read_text(encoding="utf-8") == content:
+            return requested
+    except UnicodeDecodeError:
+        pass
+    stem = requested.stem
+    suffix = requested.suffix or ".patch"
+    for index in range(1, 1000):
+        candidate = requested.with_name(f"{stem}-{index}{suffix}")
+        if not candidate.exists():
+            return candidate
+        try:
+            if candidate.read_text(encoding="utf-8") == content:
+                return candidate
+        except UnicodeDecodeError:
+            continue
+    raise RemediationError(
+        f"unable to choose an unused remediation patch path near {requested}"
+    )
+
+
 def create_pull_request(
     prepared: PreparedRemediation,
     *,
@@ -1186,52 +996,6 @@ def create_pull_request(
     return result
 
 
-def render_remediation_text(plan: RemediationPlan) -> str:
-    lines = [
-        f"remediation: {plan.status}",
-        f"minimal: {'yes' if plan.minimal else 'no'}",
-        f"attempts: {plan.attempts}/{plan.max_attempts}",
-    ]
-    if plan.minimal_secure_upgrade_proof:
-        lines.append(
-            "minimal secure upgrade proof: "
-            + (
-                "proven"
-                if plan.minimal_secure_upgrade_proof.get("proven")
-                else "not proven"
-            )
-        )
-    if plan.message:
-        lines.append(f"message: {plan.message}")
-    if plan.upgrades:
-        lines.append("upgrades:")
-        lines.extend(
-            "  - "
-            f"{item.project}: {item.from_version} -> {item.to_version} "
-            f"({', '.join(item.advisory_ids)}; confidence={item.compatibility_confidence})"
-            for item in plan.upgrades
-        )
-        for item in plan.upgrades:
-            if item.breaking_change_warning:
-                lines.append(f"    warning: {item.breaking_change_warning}")
-            if item.transitive_explanation:
-                lines.append(f"    cause: {item.transitive_explanation}")
-            if item.changelog_url:
-                lines.append(f"    changelog: {item.changelog_url}")
-    if plan.blocked:
-        lines.append("blocked:")
-        lines.extend(
-            f"  - {item.project} {item.version}: {item.reason}"
-            for item in plan.blocked
-        )
-    if plan.patches:
-        lines.append("patches:")
-        lines.extend(f"  - {patch.path}" for patch in plan.patches)
-    if plan.pull_request and plan.pull_request.url:
-        lines.append(f"pull request: {plan.pull_request.url}")
-    return "\n".join(lines)
-
-
 def dependency_graph_from_resolution(resolution: Resolution) -> DependencyGraph:
     known = {_key(distribution.name) for distribution in resolution.distributions}
     nodes: list[DependencyGraphNode] = []
@@ -1318,6 +1082,9 @@ def post_fix_result(
     reports: Mapping[str, TrustReport],
     validation: RemediationValidation,
     expected_versions: Mapping[str, str],
+    clean_install: CommandValidationResult | None = None,
+    pip_check: CommandValidationResult | None = None,
+    test_commands: Sequence[CommandValidationResult] = (),
 ) -> PostFixResult:
     graph = dependency_graph_from_resolution(resolution)
     return PostFixResult(
@@ -1326,6 +1093,9 @@ def post_fix_result(
         dependency_graph_sha256=graph.sha256,
         reports_sha256=reports_sha256(reports),
         validation=validation,
+        clean_install=clean_install,
+        pip_check=pip_check,
+        test_commands=tuple(test_commands),
     )
 
 
@@ -1399,6 +1169,32 @@ def _secure_fixed_versions(
     if not available and lower_bound not in candidates:
         candidates.insert(0, lower_bound)
     return tuple(candidates)
+
+
+def _policy_candidate_versions(
+    current: str,
+    available: Sequence[str],
+) -> tuple[Version, ...]:
+    try:
+        current_version = Version(current)
+    except InvalidVersion:
+        return ()
+    candidates: set[Version] = set()
+    for raw_version in available:
+        try:
+            parsed = Version(raw_version)
+        except InvalidVersion:
+            continue
+        if parsed > current_version and not parsed.is_prerelease:
+            candidates.add(parsed)
+    return tuple(sorted(candidates))
+
+
+def _truncate_detail(value: str, *, limit: int = 600) -> str:
+    detail = " ".join(value.split())
+    if len(detail) <= limit:
+        return detail
+    return detail[: limit - 3].rstrip() + "..."
 
 
 def _immutable_reason(
@@ -1708,7 +1504,7 @@ def _discover_source_manifest(target: Path) -> Path | None:
     pyproject = target.parent / "pyproject.toml"
     if pyproject.is_file():
         return pyproject
-    if target.name.lower() == "requirements.txt":
+    if _is_requirements_named_file(target):
         source = target.with_suffix(".in")
         if source.is_file():
             return source
@@ -1727,9 +1523,25 @@ def _input_kind(path: Path) -> str:
         return "poetry"
     if name == "pdm.lock":
         return "pdm"
-    if path.suffix.lower() in {".txt", ".in"}:
+    if path.suffix.lower() in {".txt", ".in"} or _is_requirements_lock(path):
         return "requirements"
     return "unsupported"
+
+
+def _is_requirements_named_file(path: Path) -> bool:
+    name = path.name.lower()
+    return (
+        name == "requirements.txt"
+        or name == "requirements.lock"
+        or (name.startswith("requirements") and path.suffix.lower() in {".txt", ".lock"})
+    )
+
+
+def _is_requirements_lock(path: Path) -> bool:
+    name = path.name.lower()
+    return name == "requirements.lock" or (
+        name.startswith("requirements") and path.suffix.lower() == ".lock"
+    )
 
 
 def _looks_hash_pinned(path: Path) -> bool:
@@ -2068,12 +1880,12 @@ def _updated_poetry_specifier(
         specifier = stripped
     try:
         requirement = Requirement(f"placeholder{specifier}")
-    except InvalidRequirement:
+    except InvalidRequirement as exc:
         if allow_constraint_changes:
             return f">={target}"
         raise RemediationError(
             f"unsupported Poetry version constraint {value!r}"
-        )
+        ) from exc
     return _updated_requirement(
         requirement,
         target,
@@ -2361,6 +2173,7 @@ def _is_dependency_file(path: Path) -> bool:
             "uv.lock",
         }
         or re.fullmatch(r"pylock(?:\.[^.]+)?\.toml", name) is not None
+        or _is_requirements_lock(path)
         or path.suffix.lower() in {".in", ".txt"}
     )
 

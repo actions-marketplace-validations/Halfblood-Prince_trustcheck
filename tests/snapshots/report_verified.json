@@ -89,6 +89,45 @@
           "wheel_version": null
         },
         "attestation_count": 1,
+        "dynamic_analysis": {
+          "artifact_mount": "read-only",
+          "classification": "not-run",
+          "command": [],
+          "cpu_limit": "1 CPU, 10 CPU seconds",
+          "enabled": false,
+          "error": null,
+          "evidence": {
+            "attempted_network_connections": [],
+            "child_processes": [],
+            "credential_path_accesses": [],
+            "environment_accesses": [],
+            "executable_paths": [],
+            "files_created": [],
+            "files_modified": [],
+            "persistence_attempts": [],
+            "subprocess_arguments": [],
+            "writes_outside_expected_locations": []
+          },
+          "executed": false,
+          "exit_code": null,
+          "failure_type": null,
+          "image": null,
+          "memory_limit": "512 MiB",
+          "mode": "bounded-install-analysis",
+          "mode_label": "sandboxed installation probe",
+          "network": "none",
+          "phases": [],
+          "pids_limit": 128,
+          "python_version": "3.12",
+          "root_filesystem": "read-only",
+          "sandbox": "docker",
+          "stderr": [],
+          "stdout": [],
+          "temp_filesystem": "private tmpfs",
+          "timeout_seconds": 30.0,
+          "user": "non-root",
+          "warning": "Bounded install analysis executes untrusted package build and install hooks in a disposable container. It is never enabled by default and does not prove that unobserved behavior is safe."
+        },
         "error": null,
         "filename": "demo-1.2.3-py3-none-any.whl",
         "has_provenance": true,
@@ -154,7 +193,14 @@
       "disclaimer": "These findings are heuristic indicators for review, not proof that the package is malicious.",
       "findings": [],
       "level": "none",
+      "rule_thresholds": {},
       "score": 0,
+      "score_thresholds": {
+        "critical": 75,
+        "elevated": 25,
+        "high": 50,
+        "low": 1
+      },
       "trusted_name_count": 0
     },
     "ownership": {
@@ -173,6 +219,13 @@
       "allowed_publisher_organizations": [],
       "enforced": false,
       "fail_on_severity": "none",
+      "malicious_package_thresholds": {
+        "critical": 75,
+        "elevated": 25,
+        "high": 50,
+        "low": 1
+      },
+      "malicious_rule_thresholds": {},
       "passed": true,
       "profile": "default",
       "require_expected_repository_match": false,
@@ -307,5 +360,5 @@
       }
     ]
   },
-  "schema_version": "1.10.0"
+  "schema_version": "1.12.0"
 }

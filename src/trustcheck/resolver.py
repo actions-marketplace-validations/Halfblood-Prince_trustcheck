@@ -11,7 +11,8 @@ import sys
 import tempfile
 import tomllib
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from contextlib import AbstractContextManager, nullcontext
+from dataclasses import dataclass, field, replace
 from importlib.metadata import Distribution, distributions
 from pathlib import Path
 from typing import Any, Protocol
@@ -21,6 +22,7 @@ from packaging.requirements import InvalidRequirement, Requirement
 from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
+from ._resolver_guard import write_sitecustomize
 from .indexes import (
     DependencyConfusionFinding,
     IndexConfiguration,
@@ -40,9 +42,30 @@ DEFAULT_SANDBOX_IMAGE = (
     "python:3.13-slim@"
     "sha256:c33f0bc4364a6881bed1ec0cc2665e6c53c87a43e774aaeab88e6f17af105e4f"
 )
+MINIMUM_SUPPORTED_PIP = Version("22.2")
+PIP_VERSION_PATTERN = re.compile(r"\bpip\s+([0-9][^\s]*)")
 DIGEST_PINNED_IMAGE_PATTERN = re.compile(r"^\S+@sha256:[0-9a-fA-F]{64}$")
 # This path is mounted as a fresh private tmpfs in each enforced sandbox.
 SANDBOX_TEMP_DIRECTORY = "/tmp"  # nosec B108
+STRICT_ENVIRONMENT_ALLOWLIST = frozenset(
+    {
+        "CURL_CA_BUNDLE",
+        "COMSPEC",
+        "HOME",
+        "LANG",
+        "LOCALAPPDATA",
+        "PATH",
+        "PATHEXT",
+        "REQUESTS_CA_BUNDLE",
+        "SSL_CERT_FILE",
+        "SYSTEMROOT",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "USERPROFILE",
+        "WINDIR",
+    }
+)
 
 
 class RepositoryIndexClient(Protocol):
@@ -195,7 +218,7 @@ class PipResolver:
             raise ResolutionError(f"package index inspection failed: {exc}") from exc
         if findings and not self.allow_dependency_confusion:
             details = "; ".join(
-                f"{finding.project} is present on {', '.join(finding.indexes)}"
+                _dependency_confusion_message(finding)
                 for finding in findings
             )
             raise ResolutionError(
@@ -291,7 +314,22 @@ class PipResolver:
                 "sha256 digest"
             )
         selected_mode = self._selected_sandbox_mode()
-        warnings = self._sandbox_warnings(selected_mode, risk_reasons)
+        credential_sandbox_fallback = False
+        if self.indexes.has_url_credentials and selected_mode in {"container", "bubblewrap"}:
+            if self.sandbox_mode == "auto":
+                selected_mode = "strict"
+                credential_sandbox_fallback = True
+            else:
+                raise ResolutionError(
+                    "credential-bearing index URLs cannot be passed into the "
+                    f"{selected_mode} resolver sandbox; use keyring/netrc "
+                    "credentials or a non-container resolver mode"
+                )
+        warnings = self._sandbox_warnings(
+            selected_mode,
+            risk_reasons,
+            credential_sandbox_fallback=credential_sandbox_fallback,
+        )
         if selected_mode == "strict" and risk_reasons:
             raise ResolutionError(
                 "strict resolver sandbox rejected unsafe requirement input: "
@@ -299,6 +337,8 @@ class PipResolver:
             )
         run_cwd = Path(cwd).resolve() if cwd is not None else Path.cwd().resolve()
         stage_directory: tempfile.TemporaryDirectory[str] | None = None
+        guard_directory: tempfile.TemporaryDirectory[str] | None = None
+        subprocess_env: dict[str, str] | None = None
         try:
             sandbox_workspace = run_cwd
             staged_arguments = list(install_arguments)
@@ -337,40 +377,52 @@ class PipResolver:
             if target.is_cross_target:
                 command.extend(["--only-binary", ":all:"])
             elif selected_mode == "strict":
-                command.extend(["--isolated", "--only-binary", ":all:"])
+                if not self.indexes.has_url_credentials:
+                    command.append("--isolated")
+                command.extend(["--only-binary", ":all:"])
             if offline:
                 command.append("--no-index")
-            else:
-                command.extend(self.indexes.pip_arguments())
-            command.extend(staged_arguments)
             if selected_mode == "strict":
-                command = [
-                    command[0],
-                    "-m",
-                    "trustcheck._resolver_guard",
-                    *command[3:],
-                ]
-            command, subprocess_cwd = self._sandbox_command(
-                command,
-                mode=selected_mode,
-                workspace=sandbox_workspace,
-            )
-            if cwd is None and selected_mode in {"off", "warn", "strict"}:
-                subprocess_cwd = None
+                guard_directory = tempfile.TemporaryDirectory(
+                    prefix="trustcheck-resolver-guard-"
+                )
+                guard_path = Path(guard_directory.name).resolve()
+                write_sitecustomize(guard_path)
+                subprocess_env = _strict_resolver_environment(guard_path)
+            pip_context: AbstractContextManager[
+                tuple[list[str], dict[str, str] | None]
+            ]
+            if offline:
+                pip_context = nullcontext(([], subprocess_env))
+            else:
+                pip_context = self.indexes.pip_subprocess(env=subprocess_env)
+            with pip_context as (pip_arguments, subprocess_env):
+                command.extend(pip_arguments)
+                command.extend(staged_arguments)
+                command, subprocess_cwd = self._sandbox_command(
+                    command,
+                    mode=selected_mode,
+                    workspace=sandbox_workspace,
+                )
+                if cwd is None and selected_mode in {"off", "warn", "strict"}:
+                    subprocess_cwd = None
 
-            completed = self.runner(
-                command,
-                cwd=subprocess_cwd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=False,
-                shell=False,
-            )
+                completed = self.runner(
+                    command,
+                    cwd=subprocess_cwd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=False,
+                    shell=False,
+                    env=subprocess_env,
+                )
         except OSError as exc:
             raise ResolutionError(f"unable to start pip dependency resolver: {exc}") from exc
         finally:
+            if guard_directory is not None:
+                guard_directory.cleanup()
             if stage_directory is not None:
                 stage_directory.cleanup()
         if completed.returncode != 0:
@@ -406,8 +458,16 @@ class PipResolver:
         self,
         selected_mode: str,
         risk_reasons: Sequence[str],
+        *,
+        credential_sandbox_fallback: bool = False,
     ) -> tuple[str, ...]:
         messages: list[str] = []
+        if credential_sandbox_fallback:
+            messages.append(
+                "credential-bearing index URLs are resolved in strict local mode "
+                "so pip credentials are not copied into a container or bubblewrap "
+                "sandbox"
+            )
         if selected_mode == "warn":
             detail = (
                 " Detected: " + "; ".join(dict.fromkeys(risk_reasons)) + "."
@@ -608,12 +668,56 @@ class PipResolver:
                         index_url=index_url,
                     )
                 )
+            selected_indexes = {
+                canonicalize_name(item.name): item.index_url
+                for item in annotated
+                if item.index_url is not None
+            }
+            findings = tuple(
+                _add_dependency_confusion_evidence(
+                    finding,
+                    "pip_selected_index="
+                    + selected_indexes.get(
+                        canonicalize_name(finding.project),
+                        "unknown",
+                    ),
+                )
+                for finding in findings
+            )
         except IndexError as exc:
             raise ResolutionError(f"package index inspection failed: {exc}") from exc
 
         resolution.distributions = annotated
         resolution.dependency_confusion = findings
         return resolution
+
+
+def _dependency_confusion_message(finding: DependencyConfusionFinding) -> str:
+    message = f"{finding.project} is present on {', '.join(finding.indexes)}"
+    evidence = tuple(
+        dict.fromkeys(
+            (
+                "resolver strategy: version-priority",
+                "index trust order: not enforced by pip",
+                *finding.evidence,
+            )
+        )
+    ) or (
+        "resolver_strategy=version-priority",
+        "index_trust_order=not-enforced-by-pip",
+    )
+    message += " (" + "; ".join(evidence) + ")"
+    return message
+
+
+def _add_dependency_confusion_evidence(
+    finding: DependencyConfusionFinding,
+    *evidence: str,
+) -> DependencyConfusionFinding:
+    merged = tuple(dict.fromkeys((*finding.evidence, *evidence)))
+    if merged == finding.evidence:
+        return finding
+    return replace(finding, evidence=merged)
 
 
 def _stage_sandbox_inputs(
@@ -1053,6 +1157,39 @@ def _dependency_group_risks(path: Path, group: str) -> list[str]:
         if isinstance(item, str)
         for risk in _requirement_risks(item)
     ]
+
+
+def _strict_resolver_environment(sitecustomize_dir: Path) -> dict[str, str]:
+    allowed = {name.upper() for name in STRICT_ENVIRONMENT_ALLOWLIST}
+    environment = {
+        key: value
+        for key, value in os.environ.items()
+        if key.upper() in allowed or key.upper().startswith("LC_")
+    }
+    environment.update(
+        {
+            "PIP_CONFIG_FILE": os.devnull,
+            "PIP_DISABLE_PIP_VERSION_CHECK": "1",
+            "PIP_NO_INPUT": "1",
+            "PYTHONNOUSERSITE": "1",
+            "PYTHONPATH": str(sitecustomize_dir),
+        }
+    )
+    return environment
+
+
+def parse_pip_version_text(output: str) -> Version | None:
+    match = PIP_VERSION_PATTERN.search(output)
+    if match is None:
+        return None
+    try:
+        return Version(match.group(1))
+    except InvalidVersion:
+        return None
+
+
+def is_supported_pip_version(version: Version) -> bool:
+    return version >= MINIMUM_SUPPORTED_PIP
 
 
 def parse_installation_report(payload: object) -> Resolution:

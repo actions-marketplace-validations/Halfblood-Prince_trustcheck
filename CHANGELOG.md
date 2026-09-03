@@ -6,6 +6,149 @@ The project follows Semantic Versioning for the supported public API described i
 
 ## Unreleased
 
+### Security
+
+- Hardened signed plugin execution against adjacent `.pyc` bypasses by
+  redirecting resource-bounded workers to a private bytecode cache before
+  importing verified plugin source.
+- Kept bounded dynamic-analysis artifacts private on POSIX by running the
+  container as the host UID/GID instead of making mounted artifacts
+  world-readable.
+- Run bounded dynamic-analysis containers as UID/GID `65534:65534` when
+  Trustcheck itself is launched as root, and forcibly clean up cidfile-tracked
+  Docker containers after timeouts, interruptions, client failures, or malformed
+  analyzer output.
+- Added archive size, member-count, expanded-size and compression-ratio limits
+  to plugin-manifest wheel verification.
+- Require RSA plugin-manifest signing keys to be at least 2048 bits in
+  authoring, fingerprinting, and runtime manifest verification.
+- Reject plugin wheels containing stale `RECORD.jws` or `RECORD.p7s` signatures,
+  unsupported external `.data` schemes, or duplicate installed archive paths.
+
+### Changed
+
+- Plugin-manifest signing preserves unchanged wheel member `ZipInfo` metadata
+  and writes deterministic metadata for the inserted manifest and `RECORD`.
+- Plugin-manifest signing now allows separate output only when the output
+  basename is the same valid wheel filename as the input wheel.
+- Dynamic analysis now keeps pip build isolation enabled while installing build
+  backends from the offline analyzer wheelhouse.
+- `plugin-manifest` authoring commands no longer initialize installed plugins
+  and their help output is scoped to manifest authoring and verification.
+
+### Fixed
+
+- Made the 98% coverage gate use two decimal places so rounded totals cannot
+  pass below the configured threshold.
+- Added `build` to the `test` extra so local plugin-wheel integration tests do
+  not silently skip after `.[test]`.
+- Rejected plugin wheels with unsupported `console_scripts` or `gui_scripts`
+  during signing, and rejected non-`.whl` signing output paths before writing.
+
+## [3.0.0] - 2026-07-14
+
+Package release `3.0.0` emits machine-readable report schema `1.12.0`.
+
+### Security
+
+- Removed the `sigstore-identity` plugin trust mode because plugin manifests
+  did not contain independently verified Sigstore evidence.
+- Plugin manifests that claim `sigstore_identity` or `sigstore_issuer` are now
+  rejected until genuine Sigstore bundle verification is implemented.
+- Organization plugin policy now accepts only configured trusted signing-key
+  fingerprints or exact installed-content digests.
+- Replaced plugin object IPC with bounded, versioned JSON messages and
+  parent-side reconstruction of approved result models.
+- Removed unenforced plugin `requires_network`, `requires_filesystem`, and
+  `requires_subprocess` statement fields until they can be backed by real
+  sandbox policy.
+- Advanced signed plugin manifests to `urn:trustcheck:plugin-manifest:2` and
+  plugin statements to `urn:trustcheck:plugin-statement:2`. Existing plugin
+  manifests must be regenerated and re-signed; legacy v1 manifests are
+  rejected instead of accepted under the stronger security model.
+
+### Changed
+
+- Restored the minimum combined line-and-branch coverage requirement to 98%.
+- Expanded plugin IPC, trust-policy, dynamic-analysis, and GitHub Action tests.
+- Updated build-tool pins.
+- Advanced the machine-readable report schema to `1.12.0`.
+- Dynamic analysis no longer falls back to a generic Python base image when no
+  Trustcheck analyzer image digest is configured. Until published analyzer
+  digests are recorded, `--dynamic-analysis` requires
+  `--dynamic-image IMAGE@sha256:DIGEST`.
+
+## [2.2.0] - 2026-07-05
+
+Package release `2.2.0` emits machine-readable report schema `1.11.0`.
+
+### Added
+
+- Added malicious-package heuristic rule metadata, policy-configurable
+  aggregate and per-rule thresholds, and advanced the schema to `1.11.0`.
+- Added opt-in `--dynamic-analysis` execution in a disposable, no-network,
+  non-root Docker sandbox with CPU, memory, process, and wall-clock limits.
+- Added `trustcheck manifest init|verify|update` for dependency trust
+  baselines that block repository, Trusted Publisher, SLSA, provenance,
+  index-origin, native-binary, dynamic-execution, and malicious-score
+  regressions.
+- Added `trustcheck diff` for lockfile and pull-request trust review across
+  changed direct and transitive packages, with text, JSON, Markdown, SARIF,
+  Git ref discovery, GitHub PR commenting, and optional trust-manifest
+  enforcement.
+- Added `trustcheck doctor`, concise `--summary`/`--decision` report output,
+  source/release provenance parity checks, starter policy bundles, and a
+  post-release channel parity verifier workflow.
+- Added a pinned GitHub Dependency Review pull-request gate for vulnerable
+  dependency.
+- Strengthened `scan --fix` to target policy-failing packages, validate the
+  generated graph in a clean virtual environment, run
+  `[tool.trustcheck.fix].test_commands`, support `requirements.lock`, and write
+  a review patch artifact; advanced the remediation schema to `1.3.0`.
+
+### Changed
+
+- Split CLI command orchestration, CLI rendering and target loading, service
+  support helpers, remediation models/rendering, and export model/XML helpers
+  into focused modules while preserving the existing public import facade.
+- Removed direct public runtime dependency declarations for transitive
+  Sigstore requirements `PyJWT`, `idna`, and `tuf`; the action lockfile still
+  constrains the resolved transitive set.
+
+## [2.1.2] - 2026-07-01
+
+Package release `2.1.2` emits machine-readable report schema `1.11.0`.
+
+### Changed
+
+- Corrected the changelog description for the pinned GitHub Dependency Review
+  pull-request gate.
+
+## [2.1.1] - 2026-06-28
+
+Package release `2.1.1` emits machine-readable report schema `1.11.0`.
+
+### Added
+
+- Added JSON/TOML project configuration with automatic `.trustcheck.toml` and
+  `[tool.trustcheck]` discovery and CLI-over-environment precedence.
+- Added dependency-bound, scheduled live-upstream, real SARIF-upload, mutation,
+  property-based, and expanded adversarial fuzz testing workflows.
+- Added timestamped Authenticode signing, clean-runner executable validation,
+  and Microsoft Store MSIX packaging and execution-alias tests.
+- Added Docker image build and smoke testing in CI, plus release-time
+  multi-platform GHCR image publication.
+
+### Changed
+
+- Added main-branch CI publication for GHCR Docker preview images.
+- Updated pinned GitHub Actions and Docker workflow actions to the latest
+  release versions suggested by Dependabot.
+
+## [2.1.0] - 2026-06-22
+
+Package release `2.1.0` emits machine-readable report schema `1.10.0`.
+
 ### Added
 
 - Added the first-party `trustcheck` pre-commit hook for fast, hash-aware
@@ -14,7 +157,6 @@ The project follows Semantic Versioning for the supported public API described i
   spawned resource-bounded workers, and plugin execution diagnostics.
 - Published signed raw benchmark results with exact environments, cache phases,
   timings, peak RSS, corpus hashes, and advisory disagreements.
-- Restored Python 3.10 support with CI and release-matrix coverage.
 - Added monorepo discovery, aggregate JSON/SARIF, stable relative locations,
   previous-scan baselines, and glob-scoped policy overrides.
 - Added remediation confidence, breaking-change warnings, changelog links,
@@ -164,8 +306,7 @@ The project follows Semantic Versioning for the supported public API described i
 
 - Replaced the `pypi-attestations` runtime dependency with an internal PEP 740 adapter that delegates certificate, transparency-log, signature, and identity verification directly to Sigstore.
 - Raised vulnerable Sigstore transitive dependency floors and added a Windows-only fallback to Sigstore's embedded trusted-root snapshot when TUF refresh cannot create symlinks without elevated privileges.
-- Use standard-library `tomllib` on Python 3.11+ and the conditional `tomli`
-  compatibility package on Python 3.10.
+- Use standard-library `tomllib` on Python 3.11+.
 - Moved coverage badge generation and publication into GitHub Actions, with the generated SVG maintained on a dedicated `coverage-badge` branch instead of in the source tree.
 - Renamed the reusable GitHub Action and Marketplace display name to `TrustCheck Package Scanner`.
 - Expanded the Snap Store listing with richer feature copy, quick-start examples, project links, and a dedicated storefront icon.
@@ -203,5 +344,10 @@ Package release `1.9.0` emits machine-readable report schema `1.4.0`.
 - Aligned the README, documentation site, CLI help, changelog, and JSON contract documentation around the same supported feature set.
 - Replaced temporary Discord issue and security links with stable GitHub project pages and private vulnerability reporting.
 
-[Unreleased]: https://github.com/Halfblood-Prince/trustcheck/compare/v1.9.0...HEAD
+[Unreleased]: https://github.com/Halfblood-Prince/trustcheck/compare/v3.0.0...HEAD
+[3.0.0]: https://github.com/Halfblood-Prince/trustcheck/compare/v2.2.3...v3.0.0
+[2.2.0]: https://github.com/Halfblood-Prince/trustcheck/compare/v2.1.2...v2.2.0
+[2.1.2]: https://github.com/Halfblood-Prince/trustcheck/compare/v2.1.1...v2.1.2
+[2.1.1]: https://github.com/Halfblood-Prince/trustcheck/compare/v2.1.0...v2.1.1
+[2.1.0]: https://github.com/Halfblood-Prince/trustcheck/compare/v2.0.5...v2.1.0
 [1.9.0]: https://github.com/Halfblood-Prince/trustcheck/compare/v1.8.0...v1.9.0

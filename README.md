@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/Halfblood-Prince/trustcheck/main/docs/assets/images/logo.png" width="300">
+  <img src="https://raw.githubusercontent.com/Halfblood-Prince/trustcheck/main/docs/assets/images/logo.png" width="260" alt="trustcheck logo">
 </p>
 
 # trustcheck [![Awesome](https://awesome.re/badge.svg)](https://awesome.re)
@@ -21,94 +21,53 @@
 [![PyPI Downloads](https://static.pepy.tech/personalized-badge/trustcheck?period=total&units=INTERNATIONAL_SYSTEM&left_color=BLACK&right_color=GREEN&left_text=downloads)](https://pepy.tech/projects/trustcheck)
 [![TrustCheck Package Scanner](https://img.shields.io/badge/GitHub%20Action-TrustCheck%20Package%20Scanner-blue?logo=githubactions&logoColor=white)](https://github.com/marketplace/actions/trustcheck-package-scanner)
 
-`trustcheck` is a Python package and CLI for evaluating the trust posture of PyPI releases before they are installed, promoted, or approved.
+[![Get it from the Snap Store](https://snapcraft.io/en/dark/install.svg)](https://snapcraft.io/trustcheck)
+<a href="https://pypi.org/project/trustcheck/"><img src="https://raw.githubusercontent.com/Halfblood-Prince/trustcheck/coverage-badge/PyPI.png" alt="Get it from PyPI" height="55"></a>
 
-It combines PyPI metadata, vulnerability records, provenance availability, cryptographic attestation verification, Trusted Publisher identity hints, and repository matching into a single operator-friendly report.
+`trustcheck` is a Python CLI and library for deciding whether a PyPI package,
+dependency file, or dependency update has enough trust evidence to install,
+merge, or promote.
 
-Packages that publish no provenance are treated as needing review rather than as automatic high-risk findings, while invalid provenance, partial coverage, repository mismatches, and known vulnerabilities remain stronger negative signals.
+It combines vulnerability intelligence, PyPI provenance, Sigstore
+attestations, Trusted Publisher identity, repository matching, artifact hashes,
+private-index origin checks, static artifact inspection, and policy evaluation
+into one report. JSON reports currently use JSON schema `1.12.0`; package and
+report schema versions are independent.
 
-## What it checks
-
-For a selected package version, `trustcheck` can:
-
-- fetch project and release metadata from PyPI
-- verify published provenance against artifact digests
-- interpret SLSA v1 build definitions, builders, source materials, commits,
-  workflows, and resolved build dependencies
-- detect mutable workflow references, unpinned build actions, and
-  source-to-artifact inconsistencies
-- surface Trusted Publisher repository and workflow identity hints
-- compare signer, repository, workflow, builder, build type, and source commit
-  evidence across release history
-- compare expected repository input against declared and attested signals
-- flag publisher drift, missing verification, and known vulnerabilities
-- scan requirements files, project TOML, `pylock.toml`, `Pipfile.lock`,
-  pip-tools output, and `uv.lock`, `poetry.lock`, or `pdm.lock`
-- resolve complete dependency sets with pip installation reports, including
-  constraints, nested requirements, extras, dependency groups, editable
-  requirements, and VCS references
-- audit the active Python environment or arbitrary `site-packages` directories
-- resolve against PEP 503/691 private indexes with optional keyring credentials
-- block dependency-confusion collisions across public and private indexes
-- preserve and verify lockfile artifact hashes before trusting downloaded bytes
-- plan, dry-run, apply, or publish the smallest validated secure dependency
-  upgrade set without silently widening declared constraints
-- batch OSV queries, bound concurrent target work, and store responses by
-  verified SHA-256 content digest
-- consume offline advisory snapshots, resume interrupted scans, and load
-  explicitly enabled advisory, index, artifact, policy, or renderer plugins
-- optionally inspect wheel and sdist contents without importing or executing package code
-- score typosquatting, dependency-confusion, package-history, source-code, and
-  native-binary heuristic indicators without claiming a malware verdict
-- emit text, JSON, SARIF 2.1.0, CycloneDX 1.6 JSON/XML, SPDX 2.3 JSON,
-  OpenVEX 0.2.0, or Markdown
-
-Every push also builds standalone Windows and Linux executables. The Windows
-artifact is scanned with Microsoft Defender's `MpCmdRun.exe`; the Linux
-artifact is scanned with ClamAV. Clean binaries, checksums, and scanner reports
-are retained as workflow artifacts by
-[Binary Security](https://github.com/Halfblood-Prince/trustcheck/actions/workflows/binary-security.yml).
+Standalone Windows and Linux executables are scanned by
+[Binary Security](https://github.com/Halfblood-Prince/trustcheck/actions/workflows/binary-security.yml)
+with Microsoft Defender and ClamAV.
 
 <!-- trustcheck-benchmark:start -->
 ## Latest benchmark
 
-> **Provisional historical result:** this signed run predates the five-sample,
-> full-truth-coverage publication gate and is not evidence of performance superiority.
-
-Generated `2026-06-21T08:43:40.047949+00:00` on Python `3.14.6` with `pip-audit 2.10.0`. Corpus `2026.06` covered 112 comparable package entries.
-
-| Tool | Cold p50 | Warm p50 | Warm p95 | Peak RSS | Requests p50 | Recall |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| trustcheck scan --fast | 17.08 s | 15.70 s | 15.70 s | 88.3 MiB | unknown | 1 |
-| pip-audit | 38.71 s | 39.96 s | 39.96 s | 74.4 MiB | unknown | 1 |
-
-Alias-aware agreement: `0.759197` across `109` compared packages and `227` matched advisories.
-Resolver exact match: `True` (trustcheck `22`, pip-audit `22`).
+The full fixed-input `pip-audit 2.10.1` comparison, corpus details, signed
+truth-corpus gates, and benchmark caveats live in the
+[Benchmarks](https://halfblood-prince.github.io/trustcheck/docs/reference/benchmarks/)
+reference. README benchmark markers are kept so maintainers can publish a
+reviewed table from `benchmarks/results/latest.json` when appropriate.
 <!-- trustcheck-benchmark:end -->
-## Installation
 
-Install from PyPI:
+## Installation
 
 ```bash
 pip install trustcheck
 ```
 
-Install the optional Python keyring provider when private-index credentials are
-stored in an in-process keyring backend:
+Private-index keyring support is optional:
 
 ```bash
 pip install "trustcheck[keyring]"
 ```
 
-Or install the Snap Store package:
+Snap package:
 
 ```bash
 sudo snap install trustcheck
 ```
 
-The Snap command is `trustcheck`. If the shell reports `command not found`
-immediately after installation, start a new login session or add Snap's
-command directory to the current shell:
+If the shell reports `command not found` immediately after Snap installation,
+start a new login session or update the current shell:
 
 ```bash
 export PATH="/snap/bin:$PATH"
@@ -121,413 +80,69 @@ You can always bypass shell PATH lookup with:
 snap run trustcheck inspect requests
 ```
 
-PyPI installation requirements:
+## Three Commands
 
-- Python `>=3.11`
-- Network access to PyPI
+Inspect one release and its provenance:
 
-Machine-readable reports currently use JSON schema `1.10.0`. Package and report
-schema versions are independent so documentation-only package releases do not
-force contract churn.
-
-## Pre-commit and monorepos
-
-Trustcheck publishes a first-party hook for changed dependency files:
-
-```yaml
-repos:
-  - repo: https://github.com/Halfblood-Prince/trustcheck
-    rev: v1
-    hooks:
-      - id: trustcheck
+```bash
+trustcheck inspect sampleproject --version 4.0.0 --expected-repo https://github.com/pypa/sampleproject
 ```
 
-The hook runs `--fast --no-deps --with-osv`, preserves lockfile artifact hashes,
-deduplicates filenames, and merges failures across every changed dependency file.
-For monorepos, `trustcheck-workspace . --format sarif` discovers supported files,
-aggregates repository-relative results, and accepts `--baseline` plus
-`--policy-overrides` for per-project policies.
+Scan a dependency file in CI:
 
-## TrustCheck Package Scanner
+```bash
+trustcheck scan -f requirements.txt --policy strict --format json
+```
 
-Use the TrustCheck Package Scanner action to scan a checked-in dependency file
-before merge:
+Verify before installing:
+
+```bash
+trustcheck install -r requirements.txt --policy strict
+```
+
+## Security Model
+
+Trustcheck is evidence-producing, not a proof of safety. It can block policy
+failures, malformed artifacts, dependency-confusion risks, missing or changed
+provenance, vulnerable releases, and suspicious static signals. It cannot prove
+that a package is benign, and missing upstream data may make a result
+inconclusive.
+
+Dynamic installation analysis and third-party Trustcheck plugins are opt-in and
+experimental.
+
+## GitHub Action
 
 ```yaml
 steps:
-  - uses: actions/checkout@v6
-  - uses: Halfblood-Prince/trustcheck@v1
+  - uses: actions/checkout@v7
+  - uses: Halfblood-Prince/trustcheck@v3
     with:
       target: requirements.txt
       policy: strict
 ```
 
-The action installs and runs `trustcheck`, uploads `trustcheck-report.json` as
-a workflow artifact, and fails the job with the CLI's exit code when policy
-evaluation fails. `target` also accepts a PyPI package name, `pyproject.toml`,
-`pylock.toml`, `Pipfile.lock`, `uv.lock`, `poetry.lock`, or `pdm.lock`.
-Each stable release publishes an immutable full version tag and updates the
-compatible major action tag used above.
-
-Produce SARIF for GitHub code scanning without repeating the audit:
-
-```yaml
-- uses: Halfblood-Prince/trustcheck@v1
-  id: trustcheck
-  with:
-    target: requirements.txt
-    format: sarif
-
-- uses: github/codeql-action/upload-sarif@v4
-  if: always()
-  with:
-    sarif_file: ${{ steps.trustcheck.outputs.report-path }}
-```
-
-See the [CI integration guide](https://halfblood-prince.github.io/trustcheck/guides/ci-integration/)
-for custom policies, OSV, dependency traversal, outputs, and report naming.
-
-## Quick start
-
-Inspect the latest release:
-
-```bash
-trustcheck inspect requests
-```
-
-Inspect a specific version:
-
-```bash
-trustcheck inspect sampleproject --version 4.0.0
-```
-
-Show only known vulnerabilities for a release:
-
-```bash
-trustcheck scan sampleproject --version 4.0.0 --fast
-```
-
-Scan profiles make the analysis depth explicit. `--fast` (the default) performs
-dependency resolution and advisory lookup only. `--standard` adds provenance,
-while `--full` adds static archives, native binaries, release history, and
-malicious-package heuristics. Artifact breadth defaults to the best compatible
-wheel for the requested target, with an sdist fallback.
-
-```bash
-trustcheck scan -f requirements.txt --standard
-trustcheck scan sampleproject --version 4.0.0 --full --max-workers 8
-trustcheck scan sampleproject --full --artifact-scope all --strict
-```
-
-Use `--artifact-scope sdist` for source review or `--artifact-scope all` for a
-strict whole-release review.
-
-Enrich vulnerability intelligence with OSV and GitHub Advisory Database data:
-
-```bash
-trustcheck scan jinja2 --version 2.10.0 --with-osv
-```
-
-Merge OSV, Ecosyste.ms, a private OSV-compatible service, CISA KEV, and FIRST
-EPSS intelligence:
-
-```bash
-trustcheck scan jinja2 \
-  --version 2.10.0 \
-  --with-osv \
-  --with-ecosystems \
-  --osv-url https://advisories.example.com \
-  --with-kev \
-  --with-epss
-```
-
-Gate only critical, known-exploited, or fixable vulnerabilities:
-
-```bash
-trustcheck scan -f pylock.toml --fail-on-vulnerability kev
-```
-
-Require verified publishers to belong to an approved organization:
-
-```bash
-trustcheck inspect sampleproject \
-  --version 4.0.0 \
-  --trusted-publisher-organization github:pypa
-```
-
-Custom policy files can suppress a specific advisory temporarily, but every
-suppression must name an owner, justification, and ISO expiration date.
-
-Inspect a package and its direct dependencies:
-
-```bash
-trustcheck inspect sampleproject --version 4.0.0 --with-deps
-```
-
-Inspect the full transitive dependency tree:
-
-```bash
-trustcheck inspect sampleproject --version 4.0.0 --with-transitive-deps
-```
-
-Inspect every package listed in a requirements-style file:
-
-```bash
-trustcheck inspect -f requirements.txt
-```
-
-Resolution uses `pip install --dry-run --report` and includes transitive
-packages selected by pip:
-
-```bash
-trustcheck scan -f requirements.txt \
-  --constraint constraints.txt \
-  --python-version 3.12 \
-  --platform manylinux_2_28_x86_64 \
-  --implementation cp \
-  --abi cp312
-```
-
-Pip may invoke build-backend metadata hooks even in dry-run mode. Trustcheck
-can isolate that resolver invocation:
-
-```bash
-trustcheck scan -f requirements.txt --sandbox auto
-```
-
-`--sandbox auto` is the default. It prefers Bubblewrap on Linux, then Docker or
-Podman, and falls back to strict wheel-only resolution when no runtime is
-available. The full mode set is:
-
-- `warn`: explicitly preserve host pip behavior and emit an execution-risk warning
-- `off`: preserve pip behavior without the warning
-- `container`: run pip as an unprivileged process in a read-only Docker/Podman
-  container with dropped capabilities and only staged resolver inputs mounted
-- `bubblewrap`: run pip in low-privilege Linux namespaces with a read-only
-  staged input tree, read-only system paths, and a cleared environment
-- `strict`: reject editable, VCS, local non-wheel, direct non-wheel, and source
-  archive inputs, ignore user pip configuration, and require wheels for every
-  resolved package; child-process creation is denied so unexpected transitive
-  source hooks and VCS commands fail closed
-
-Container and Bubblewrap modes retain network access for package-index
-resolution. Requirements, nested includes, constraints, dependency-group
-files, and referenced local dependencies are copied to a temporary input tree;
-the project workspace is not mounted. Container images must be pinned by a
-full SHA-256 digest when supplied with `--sandbox-image`. Cross-target
-resolution is always wheel-only.
-
-Inspect dependencies declared in a TOML project file:
-
-```bash
-trustcheck inspect -f pyproject.toml
-```
-
-Plan the smallest constraint-compatible secure upgrade set:
-
-```bash
-trustcheck scan -f requirements.txt \
-  --with-osv \
-  --plan-fixes \
-  --remediation-output reports/trustcheck-remediation.json
-```
-
-Generate and validate the exact patch without changing the working tree:
-
-```bash
-trustcheck scan -f pyproject.toml --with-osv --fix --dry-run
-```
-
-Apply the same transaction only after re-resolution and a complete rescan:
-
-```bash
-trustcheck scan -f uv.lock --with-osv --fix
-```
-
-Secure versions excluded by a declared range remain blocked unless
-`--allow-constraint-changes` is passed. Editable, local-path, direct-archive,
-and VCS dependencies are reported as requiring human remediation.
-
-Select project extras and dependency groups:
-
-```bash
-trustcheck scan -f pyproject.toml --extra security --group test
-```
-
-Inspect exact direct and transitive versions from a supported lockfile:
-
-```bash
-trustcheck inspect -f pylock.toml --with-transitive-deps
-trustcheck scan -f Pipfile.lock
-```
-
-Run a bounded, resumable scan and publish an advisory snapshot:
-
-```bash
-trustcheck scan -f requirements.txt \
-  --with-osv \
-  --max-workers 8 \
-  --resume-state .trustcheck/scan-state.json \
-  --write-advisory-snapshot .trustcheck/advisories.json \
-  --sign-advisory-snapshot
-```
-
-Signed snapshots include source URLs, generation and expiration times, and a
-SHA-256 digest of canonical advisory records. Reading one requires the trusted
-Sigstore certificate identity and accepts snapshots for at most seven days by
-default; adjust that bound with `--max-advisory-age HOURS`.
-
-Enable an installed, signed plugin explicitly:
-
-```bash
-trustcheck scan -f requirements.txt --plugin policy:company-policy
-```
-
-Every plugin must be explicitly allowlisted. Trustcheck verifies its signed
-`trustcheck-plugin.json` name, kind, entry point, and API version before using a
-spawned resource-bounded worker. Optional signer fingerprints live under
-`_trustcheck.trusted_signers` in plugin config. Each call is reported in
-`diagnostics.plugin_executions` with status, duration, and isolation state.
-
-Hash-pinned pip-tools output is detected automatically. Every retained
-lockfile hash is emitted in combined JSON and checked against the downloaded
-artifact. This integrity check does not require `--inspect-artifacts`.
-
-Resolve and audit from a private PEP 503/691 index:
-
-```bash
-trustcheck scan -f requirements.txt \
-  --index-url https://username@packages.example.com/simple \
-  --keyring-provider subprocess
-```
-
-Adding a public fallback is deliberately guarded:
-
-```bash
-trustcheck scan -f requirements.txt \
-  --index-url https://username@packages.example.com/simple \
-  --extra-index-url https://pypi.org/simple
-```
-
-If the same normalized project name exists on both indexes, the scan stops
-with a dependency-confusion error. `--allow-dependency-confusion` is available
-for a source collision that has been independently reviewed; the finding
-remains in combined JSON.
-
-Audit the active environment:
-
-```bash
-trustcheck environment
-```
-
-Audit one or more explicit `site-packages` directories:
-
-```bash
-trustcheck environment --path .venv/lib/python3.12/site-packages
-```
-
-Statically inspect wheel and sdist contents:
-
-```bash
-trustcheck inspect sampleproject --version 4.0.0 --inspect-artifacts --verbose
-```
-
-Artifact inspection validates wheel `RECORD` hashes, lists console scripts,
-parses Python source with `ast`, detects suspicious capability combinations,
-and compares wheel and sdist metadata. PE, ELF, and Mach-O files are inspected
-for imported libraries, embedded signature presence, entropy, and embedded
-payload signatures. It reads archive bytes only and never imports the
-inspected package.
-
-Name, index, ownership, repository, and release-cadence heuristics run during
-normal inspection. Add organization-specific reference names with repeatable
-`--trusted-project`:
-
-```bash
-trustcheck inspect -f requirements.txt \
-  --trusted-project internal-sdk \
-  --trusted-project internal-auth
-```
-
-Every malicious-package finding is explicitly labeled as a heuristic indicator
-for review, not proof that a package is malicious.
-
-Require a release to match an expected repository:
-
-```bash
-trustcheck inspect sampleproject \
-  --version 4.0.0 \
-  --expected-repo https://github.com/pypa/sampleproject
-```
-
-Emit JSON for another tool:
-
-```bash
-trustcheck inspect sampleproject --version 4.0.0 --format json
-```
-
-Emit combined JSON for a requirements-style, TOML, or lockfile scan:
-
-```bash
-trustcheck scan -f requirements.txt --format json
-```
-
-Write SARIF, SBOM, VEX, or Markdown output directly to a file:
-
-```bash
-trustcheck scan -f requirements.txt \
-  --format sarif \
-  --output-file reports/trustcheck.sarif
-
-trustcheck scan -f pylock.toml \
-  --format cyclonedx-json \
-  --output-file reports/trustcheck.cdx.json
-```
-
-Supported industry formats are `sarif`, `cyclonedx-json`, `cyclonedx-xml`,
-`spdx-json`, `openvex`, and `markdown`. SBOM exports retain package purls,
-vulnerabilities, provenance coverage, artifact hashes, recommendations, and
-policy violations.
-
-Emit only vulnerability records as JSON:
-
-```bash
-trustcheck scan sampleproject --version 4.0.0 --format json
-```
-
-Fail CI when full verification is missing:
-
-```bash
-trustcheck inspect sampleproject --version 4.0.0 --strict
-```
-
-Use it from Python:
-
-```python
-from trustcheck import inspect_package
-
-report = inspect_package("sampleproject", version="4.0.0", include_dependencies=True)
-print(report.recommendation)
-```
+Use `@v3` for compatible updates. For immutable release gates, pin the Action
+and supporting actions to a full commit SHA such as
+`Halfblood-Prince/trustcheck@<full-release-commit-sha>`.
 
 ## Documentation
 
-Full documentation: https://halfblood-prince.github.io/trustcheck/
+Full docs: <https://halfblood-prince.github.io/trustcheck/docs/>
 
-- Getting started: [Installation](https://halfblood-prince.github.io/trustcheck/getting-started/installation/) and [Quickstart](https://halfblood-prince.github.io/trustcheck/getting-started/quickstart/)
-- CLI usage: [CLI overview](https://halfblood-prince.github.io/trustcheck/cli/), [Policies](https://halfblood-prince.github.io/trustcheck/cli/policies/), and [Config and offline mode](https://halfblood-prince.github.io/trustcheck/cli/configuration/)
-- Integrations: [JSON contract](https://halfblood-prince.github.io/trustcheck/reference/json-contract/), [Python API](https://halfblood-prince.github.io/trustcheck/reference/python-api/), and [Compatibility](https://halfblood-prince.github.io/trustcheck/reference/compatibility/)
-- Trust model: [Verification model and repository matching](https://halfblood-prince.github.io/trustcheck/reference/trust-model/)
-- Automation: [CI integration](https://halfblood-prince.github.io/trustcheck/guides/ci-integration/)
-- Performance and extensibility: [Batching, caching, snapshots, resume state, and plugins](https://halfblood-prince.github.io/trustcheck/reference/performance-extensibility/)
-- Benchmarks: [Reproducible comparison with pip-audit](https://halfblood-prince.github.io/trustcheck/reference/benchmarks/)
-- Project details: [Changelog](https://halfblood-prince.github.io/trustcheck/changelog/)
+- [Installation](https://halfblood-prince.github.io/trustcheck/docs/getting-started/installation/)
+- [Quickstart](https://halfblood-prince.github.io/trustcheck/docs/getting-started/quickstart/)
+- [CLI overview](https://halfblood-prince.github.io/trustcheck/docs/cli/)
+- [CI integration](https://halfblood-prince.github.io/trustcheck/docs/guides/ci-integration/)
+- [Trust model](https://halfblood-prince.github.io/trustcheck/docs/reference/trust-model/)
+- [Limitations and data flows](https://halfblood-prince.github.io/trustcheck/docs/reference/limitations-data-flows/)
+- [Benchmarks](https://halfblood-prince.github.io/trustcheck/docs/reference/benchmarks/)
 
-Project support:
+## Support
 
-- Bugs and feature requests: [GitHub Issues](https://github.com/Halfblood-Prince/trustcheck/issues)
-- Sensitive security reports: [GitHub private vulnerability reporting](https://github.com/Halfblood-Prince/trustcheck/security/advisories/new)
-- Security policy: [SECURITY.md](https://github.com/Halfblood-Prince/trustcheck/security/policy)
+- Bugs and feature requests: <https://github.com/Halfblood-Prince/trustcheck/issues>
+- Sensitive security reports: <https://github.com/Halfblood-Prince/trustcheck/security/advisories/new>
+- Security policy: <https://github.com/Halfblood-Prince/trustcheck/security/policy>
 
 ## License
 

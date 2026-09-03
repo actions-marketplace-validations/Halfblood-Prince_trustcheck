@@ -5,120 +5,78 @@ import json
 import re
 import uuid
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 from datetime import datetime, timezone
-from html import escape as html_escape
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as package_version
 from pathlib import Path, PureWindowsPath
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Any
 from urllib import parse
 
 from packaging.utils import canonicalize_name
 
 from .contract import deserialize_report
+from .export_cyclonedx import render_cyclonedx_json_export, render_cyclonedx_xml_export
+from .export_markdown import render_markdown_export
+from .export_models import (
+    CYCLONEDX_17_NAMESPACE,
+    OPENVEX_CONTEXT,
+    SARIF_SCHEMA,
+    SPDX_3_CONTEXT,
+    SPDX_3_SPEC_VERSION,
+)
+from .export_models import (
+    CYCLONEDX_NAMESPACE as CYCLONEDX_NAMESPACE,
+)
+from .export_models import (
+    INDUSTRY_OUTPUT_FORMATS as INDUSTRY_OUTPUT_FORMATS,
+)
+from .export_models import (
+    OUTPUT_FORMATS as OUTPUT_FORMATS,
+)
+from .export_models import (
+    ExportPackage as ExportPackage,
+)
+from .export_models import (
+    SourceLocation as SourceLocation,
+)
+from .export_models import (
+    package_purl as package_purl,
+)
+from .export_models import (
+    recommended_extension as recommended_extension,
+)
+from .export_openvex import render_openvex_export
+from .export_sarif import render_sarif_export
+from .export_spdx import render_spdx3_json_export, render_spdx_json_export
+from .export_xml import (
+    _is_xml_character as _is_xml_character,
+)
+from .export_xml import (
+    _xml_escape as _xml_escape,
+)
+from .export_xml import (
+    _xml_local_name as _xml_local_name,
+)
+from .export_xml import (
+    _xml_properties as _xml_properties,
+)
+from .export_xml import (
+    _xml_tag as _xml_tag,
+)
+from .export_xml import (
+    _xml_text as _xml_text,
+)
+from .export_xml import (
+    _XmlElement as _XmlElement,
+)
+from .export_xml import (
+    _XmlTree as _XmlTree,
+)
 from .models import HeuristicFinding, SlsaProvenance, TrustReport, VulnerabilityRecord
 from .resolver import ArtifactReference
 
 if TYPE_CHECKING:
     from .plugins import PluginManager
-
-OUTPUT_FORMATS: Final = (
-    "text",
-    "json",
-    "sarif",
-    "cyclonedx-json",
-    "cyclonedx-xml",
-    "spdx-json",
-    "openvex",
-    "markdown",
-)
-INDUSTRY_OUTPUT_FORMATS: Final = OUTPUT_FORMATS[2:]
-SARIF_SCHEMA = (
-    "https://docs.oasis-open.org/sarif/sarif/v2.1.0/"
-    "errata01/os/schemas/sarif-schema-2.1.0.json"
-)
-CYCLONEDX_NAMESPACE = "http://cyclonedx.org/schema/bom/1.6"
-OPENVEX_CONTEXT = "https://openvex.dev/ns/v0.2.0"
-
-
-class _XmlElement:
-    def __init__(
-        self,
-        tag: str,
-        attributes: Mapping[str, str] | None = None,
-    ) -> None:
-        self.tag = tag
-        self.attributes = dict(attributes or {})
-        self.children: list[_XmlElement] = []
-        self.text: str | None = None
-
-
-class _XmlTree:
-    """Minimal serializer-only XML tree for deterministic CycloneDX output."""
-
-    @staticmethod
-    def Element(
-        tag: str,
-        attributes: Mapping[str, str] | None = None,
-    ) -> _XmlElement:
-        return _XmlElement(tag, attributes)
-
-    @staticmethod
-    def SubElement(
-        parent: _XmlElement,
-        tag: str,
-        attributes: Mapping[str, str] | None = None,
-    ) -> _XmlElement:
-        element = _XmlElement(tag, attributes)
-        parent.children.append(element)
-        return element
-
-    @staticmethod
-    def serialize(element: _XmlElement) -> str:
-        document = _serialize_xml_element(element, level=0, is_root=True)
-        return "<?xml version='1.0' encoding='utf-8'?>\n" + document
-
-
-@dataclass(frozen=True, slots=True)
-class SourceLocation:
-    uri: str
-    line: int | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class ExportPackage:
-    report: TrustReport
-    source: SourceLocation | None = None
-    artifacts: tuple[ArtifactReference, ...] = ()
-
-    @property
-    def purl(self) -> str:
-        return package_purl(self.report.project, self.report.version)
-
-
-def package_purl(project: str, version: str) -> str:
-    name = parse.quote(canonicalize_name(project), safe=".-_~")
-    encoded_version = parse.quote(version, safe=".-_~+")
-    return f"pkg:pypi/{name}@{encoded_version}"
-
-
-def recommended_extension(output_format: str) -> str:
-    extensions = {
-        "text": ".txt",
-        "json": ".json",
-        "sarif": ".sarif",
-        "cyclonedx-json": ".cdx.json",
-        "cyclonedx-xml": ".cdx.xml",
-        "spdx-json": ".spdx.json",
-        "openvex": ".openvex.json",
-        "markdown": ".md",
-    }
-    try:
-        return extensions[output_format]
-    except KeyError as exc:
-        raise ValueError(f"unsupported output format: {output_format}") from exc
-
 
 def render_export(
     output_format: str,
@@ -131,21 +89,40 @@ def render_export(
 ) -> str:
     timestamp = _timestamp(generated_at)
     if output_format == "sarif":
-        payload = _sarif_document(packages, source_name, failures)
-        return _json_text(payload)
+        return render_sarif_export(packages, source_name, failures)
     if output_format == "cyclonedx-json":
-        payload = _cyclonedx_document(packages, source_name, failures, timestamp)
-        return _json_text(payload)
+        return render_cyclonedx_json_export(
+            packages,
+            source_name,
+            failures,
+            timestamp,
+        )
     if output_format == "cyclonedx-xml":
-        return _cyclonedx_xml(packages, source_name, failures, timestamp)
+        return render_cyclonedx_xml_export(packages, source_name, failures, timestamp)
+    if output_format == "cyclonedx-1.7-json":
+        return render_cyclonedx_json_export(
+            packages,
+            source_name,
+            failures,
+            timestamp,
+            spec_version="1.7",
+        )
+    if output_format == "cyclonedx-1.7-xml":
+        return render_cyclonedx_xml_export(
+            packages,
+            source_name,
+            failures,
+            timestamp,
+            spec_version="1.7",
+        )
     if output_format == "spdx-json":
-        payload = _spdx_document(packages, source_name, failures, timestamp)
-        return _json_text(payload)
+        return render_spdx_json_export(packages, source_name, failures, timestamp)
+    if output_format == "spdx-3-json":
+        return render_spdx3_json_export(packages, source_name, failures, timestamp)
     if output_format == "openvex":
-        payload = _openvex_document(packages, source_name, timestamp)
-        return _json_text(payload)
+        return render_openvex_export(packages, source_name, timestamp)
     if output_format == "markdown":
-        return _markdown_document(packages, source_name, failures)
+        return render_markdown_export(packages, source_name, failures)
     if plugin_manager is not None:
         return plugin_manager.render(
             output_format,
@@ -376,6 +353,10 @@ def _sarif_document(
                         "heuristic": True,
                         "confidence": finding.confidence,
                         "score": finding.score,
+                        "ruleVersion": finding.rule_version,
+                        "falsePositiveRate": finding.false_positive_rate,
+                        "falsePositiveRateKind": "estimated-prior",
+                        "scoreThreshold": finding.score_threshold,
                         "category": finding.category,
                         "evidence": finding.evidence,
                         "artifact": finding.artifact,
@@ -707,6 +688,8 @@ def _cyclonedx_document(
     source_name: str,
     failures: Sequence[Mapping[str, str]],
     timestamp: str,
+    *,
+    spec_version: str = "1.6",
 ) -> dict[str, Any]:
     components = _cyclonedx_components(packages)
     properties = [
@@ -743,9 +726,9 @@ def _cyclonedx_document(
         ),
     )
     return {
-        "$schema": "http://cyclonedx.org/schema/bom-1.6.schema.json",
+        "$schema": f"http://cyclonedx.org/schema/bom-{spec_version}.schema.json",
         "bomFormat": "CycloneDX",
-        "specVersion": "1.6",
+        "specVersion": spec_version,
         "serialNumber": f"urn:uuid:{uuid.uuid5(uuid.NAMESPACE_URL, identity)}",
         "version": 1,
         "metadata": {
@@ -953,6 +936,10 @@ def _cyclonedx_properties(
                     "severity": finding.severity,
                     "confidence": finding.confidence,
                     "score": finding.score,
+                    "rule_version": finding.rule_version,
+                    "false_positive_rate": finding.false_positive_rate,
+                    "false_positive_rate_kind": "estimated-prior",
+                    "score_threshold": finding.score_threshold,
                     "message": finding.message,
                     "evidence": finding.evidence,
                     "location": finding.location,
@@ -1139,45 +1126,64 @@ def _cyclonedx_xml(
     source_name: str,
     failures: Sequence[Mapping[str, str]],
     timestamp: str,
+    *,
+    spec_version: str = "1.6",
 ) -> str:
-    document = _cyclonedx_document(packages, source_name, failures, timestamp)
+    namespace = _cyclonedx_namespace(spec_version)
+
+    def tag(name: str) -> str:
+        return _xml_tag(name, namespace=namespace)
+
+    def text(parent: _XmlElement, name: str, value: str) -> None:
+        _xml_text(parent, name, value, namespace=namespace)
+
+    def properties(parent: _XmlElement, values: object) -> None:
+        _xml_properties(parent, values, namespace=namespace)
+
+    document = _cyclonedx_document(
+        packages,
+        source_name,
+        failures,
+        timestamp,
+        spec_version=spec_version,
+    )
     root = _XmlTree.Element(
-        _xml_tag("bom"),
+        tag("bom"),
         {
             "serialNumber": str(document["serialNumber"]),
             "version": "1",
         },
     )
-    metadata = _XmlTree.SubElement(root, _xml_tag("metadata"))
-    _xml_text(metadata, "timestamp", timestamp)
-    tools = _XmlTree.SubElement(metadata, _xml_tag("tools"))
-    tool_components = _XmlTree.SubElement(tools, _xml_tag("components"))
+    metadata = _XmlTree.SubElement(root, tag("metadata"))
+    text(metadata, "timestamp", timestamp)
+    tools = _XmlTree.SubElement(metadata, tag("tools"))
+    tool_components = _XmlTree.SubElement(tools, tag("components"))
     tool = _XmlTree.SubElement(
         tool_components,
-        _xml_tag("component"),
+        tag("component"),
         {"type": "application"},
     )
-    _xml_text(tool, "name", "trustcheck")
-    _xml_text(tool, "version", _tool_version())
-    _xml_properties(
+    text(tool, "name", "trustcheck")
+    text(tool, "version", _tool_version())
+    properties(
         metadata,
         document["metadata"]["properties"],
     )
 
-    components_element = _XmlTree.SubElement(root, _xml_tag("components"))
+    components_element = _XmlTree.SubElement(root, tag("components"))
     for component in document["components"]:
         component_element = _XmlTree.SubElement(
             components_element,
-            _xml_tag("component"),
+            tag("component"),
             {
                 "type": str(component["type"]),
                 "bom-ref": str(component["bom-ref"]),
             },
         )
-        _xml_text(component_element, "name", str(component["name"]))
-        _xml_text(component_element, "version", str(component["version"]))
+        text(component_element, "name", str(component["name"]))
+        text(component_element, "version", str(component["version"]))
         if component.get("description"):
-            _xml_text(
+            text(
                 component_element,
                 "description",
                 str(component["description"]),
@@ -1185,44 +1191,44 @@ def _cyclonedx_xml(
         if component.get("hashes"):
             hashes = _XmlTree.SubElement(
                 component_element,
-                _xml_tag("hashes"),
+                tag("hashes"),
             )
             for item in component["hashes"]:
                 hash_element = _XmlTree.SubElement(
                     hashes,
-                    _xml_tag("hash"),
+                    tag("hash"),
                     {"alg": str(item["alg"])},
                 )
                 hash_element.text = str(item["content"])
-        _xml_text(component_element, "purl", str(component["purl"]))
+        text(component_element, "purl", str(component["purl"]))
         if component.get("externalReferences"):
             references = _XmlTree.SubElement(
                 component_element,
-                _xml_tag("externalReferences"),
+                tag("externalReferences"),
             )
             for reference in component["externalReferences"]:
                 reference_element = _XmlTree.SubElement(
                     references,
-                    _xml_tag("reference"),
+                    tag("reference"),
                     {"type": str(reference["type"])},
                 )
-                _xml_text(reference_element, "url", str(reference["url"]))
-        _xml_properties(component_element, component.get("properties", []))
+                text(reference_element, "url", str(reference["url"]))
+        properties(component_element, component.get("properties", []))
 
     dependencies_element = _XmlTree.SubElement(
         root,
-        _xml_tag("dependencies"),
+        tag("dependencies"),
     )
     for relationship in document["dependencies"]:
         dependency = _XmlTree.SubElement(
             dependencies_element,
-            _xml_tag("dependency"),
+            tag("dependency"),
             {"ref": str(relationship["ref"])},
         )
         for child_ref in relationship["dependsOn"]:
             _XmlTree.SubElement(
                 dependency,
-                _xml_tag("dependency"),
+                tag("dependency"),
                 {"ref": str(child_ref)},
             )
 
@@ -1230,55 +1236,55 @@ def _cyclonedx_xml(
     if vulnerabilities:
         vulnerabilities_element = _XmlTree.SubElement(
             root,
-            _xml_tag("vulnerabilities"),
+            tag("vulnerabilities"),
         )
         for vulnerability in vulnerabilities:
             vulnerability_element = _XmlTree.SubElement(
                 vulnerabilities_element,
-                _xml_tag("vulnerability"),
+                tag("vulnerability"),
                 {"bom-ref": str(vulnerability["bom-ref"])},
             )
-            _xml_text(vulnerability_element, "id", str(vulnerability["id"]))
+            text(vulnerability_element, "id", str(vulnerability["id"]))
             source = vulnerability.get("source")
             if isinstance(source, Mapping):
                 source_element = _XmlTree.SubElement(
                     vulnerability_element,
-                    _xml_tag("source"),
+                    tag("source"),
                 )
                 if source.get("name"):
-                    _xml_text(source_element, "name", str(source["name"]))
+                    text(source_element, "name", str(source["name"]))
                 if source.get("url"):
-                    _xml_text(source_element, "url", str(source["url"]))
+                    text(source_element, "url", str(source["url"]))
             ratings = vulnerability.get("ratings")
             if isinstance(ratings, list) and ratings:
                 ratings_element = _XmlTree.SubElement(
                     vulnerability_element,
-                    _xml_tag("ratings"),
+                    tag("ratings"),
                 )
                 for rating in ratings:
                     rating_element = _XmlTree.SubElement(
                         ratings_element,
-                        _xml_tag("rating"),
+                        tag("rating"),
                     )
                     if rating.get("score") is not None:
-                        _xml_text(
+                        text(
                             rating_element,
                             "score",
                             str(rating["score"]),
                         )
-                    _xml_text(
+                    text(
                         rating_element,
                         "severity",
                         str(rating["severity"]),
                     )
                     if rating.get("method"):
-                        _xml_text(
+                        text(
                             rating_element,
                             "method",
                             str(rating["method"]),
                         )
                     if rating.get("vector"):
-                        _xml_text(
+                        text(
                             rating_element,
                             "vector",
                             str(rating["vector"]),
@@ -1287,30 +1293,30 @@ def _cyclonedx_xml(
             if isinstance(cwes, list) and cwes:
                 cwes_element = _XmlTree.SubElement(
                     vulnerability_element,
-                    _xml_tag("cwes"),
+                    tag("cwes"),
                 )
                 for cwe in cwes:
-                    _xml_text(cwes_element, "cwe", str(cwe))
-            _xml_text(
+                    text(cwes_element, "cwe", str(cwe))
+            text(
                 vulnerability_element,
                 "description",
                 str(vulnerability["description"]),
             )
             affects_element = _XmlTree.SubElement(
                 vulnerability_element,
-                _xml_tag("affects"),
+                tag("affects"),
             )
             for affected in vulnerability["affects"]:
                 target_element = _XmlTree.SubElement(
                     affects_element,
-                    _xml_tag("target"),
+                    tag("target"),
                 )
-                _xml_text(target_element, "ref", str(affected["ref"]))
-            _xml_properties(
+                text(target_element, "ref", str(affected["ref"]))
+            properties(
                 vulnerability_element,
                 vulnerability.get("properties", []),
             )
-    return _XmlTree.serialize(root)
+    return _XmlTree.serialize(root, namespace=namespace)
 
 
 def _spdx_document(
@@ -1410,6 +1416,263 @@ def _spdx_document(
     }
 
 
+def _spdx3_document(
+    packages: Sequence[ExportPackage],
+    source_name: str,
+    failures: Sequence[Mapping[str, str]],
+    timestamp: str,
+) -> dict[str, object]:
+    identity = _stable_digest(
+        source_name,
+        *(package.purl for package in packages),
+        *(
+            vulnerability.id
+            for package in packages
+            for vulnerability in package.report.vulnerabilities
+        ),
+        *(
+            f"{failure.get('requirement') or 'unknown'}:"
+            f"{failure.get('message') or 'unknown failure'}"
+            for failure in failures
+        ),
+    )
+    namespace = f"https://trustcheck.dev/spdx3/{identity}"
+    document_id = f"{namespace}#SPDXRef-DOCUMENT"
+    tool_id = f"{namespace}#SPDXRef-Tool-trustcheck"
+    creation_info: dict[str, object] = {
+        "type": "CreationInfo",
+        "specVersion": SPDX_3_SPEC_VERSION,
+        "created": timestamp,
+        "createdUsing": [tool_id],
+        "createdBy": [tool_id],
+    }
+
+    package_items: dict[str, dict[str, object]] = {}
+    relationships: list[dict[str, object]] = []
+    annotations: list[dict[str, object]] = []
+    for package in packages:
+        spdx_id = _spdx3_id(namespace, package.report.project, package.report.version)
+        package_items[package.purl] = _spdx3_package(
+            package,
+            spdx_id,
+            creation_info,
+        )
+        relationships.append(
+            _spdx3_relationship(
+                namespace,
+                document_id,
+                "describes",
+                spdx_id,
+                creation_info,
+            )
+        )
+        for dependency in package.report.dependencies:
+            dependency_purl = package_purl(
+                dependency.project,
+                dependency.version,
+            )
+            dependency_id = _spdx3_id(
+                namespace,
+                dependency.project,
+                dependency.version,
+            )
+            package_items.setdefault(
+                dependency_purl,
+                _spdx3_dependency_package(
+                    dependency,
+                    dependency_id,
+                    creation_info,
+                ),
+            )
+            relationships.append(
+                _spdx3_relationship(
+                    namespace,
+                    spdx_id,
+                    "dependsOn",
+                    dependency_id,
+                    creation_info,
+                )
+            )
+        annotations.extend(_spdx3_annotations(package, spdx_id, creation_info))
+    annotations.extend(
+        _spdx3_annotation(
+            namespace,
+            document_id,
+            (
+                "trustcheck:scan-failure:"
+                f"{failure.get('requirement') or 'unknown'}="
+                f"{failure.get('message') or 'unknown failure'}"
+            ),
+            creation_info,
+        )
+        for failure in failures
+    )
+    policy_passed = (
+        all(package.report.policy.passed for package in packages)
+        and not failures
+    )
+    root_elements: list[str] = []
+    for relationship in relationships:
+        raw_to = relationship.get("to")
+        if relationship.get("relationshipType") == "describes" and isinstance(raw_to, list):
+            root_elements.extend(str(item) for item in raw_to)
+    elements: list[dict[str, object]] = [
+        {
+            "type": "Tool",
+            "spdxId": tool_id,
+            "creationInfo": creation_info,
+            "name": "trustcheck",
+            "softwareVersion": _tool_version(),
+        },
+        *[package_items[key] for key in sorted(package_items)],
+        *_dedupe_object_dicts(relationships),
+        *annotations,
+    ]
+    return {
+        "@context": SPDX_3_CONTEXT,
+        "type": "SpdxDocument",
+        "spdxId": document_id,
+        "creationInfo": creation_info,
+        "name": f"trustcheck-{_filename_token(source_name)}",
+        "dataLicense": "CC0-1.0",
+        "profileConformance": ["core", "software", "simpleLicensing"],
+        "rootElement": root_elements,
+        "element": elements,
+        "comment": (
+            f"trustcheck:source={source_name}\n"
+            f"trustcheck:policy:passed={_bool_text(policy_passed)}"
+            "\n"
+            f"trustcheck:recommendation={_worst_recommendation(packages)}"
+        ),
+    }
+
+
+def _spdx3_package(
+    package: ExportPackage,
+    spdx_id: str,
+    creation_info: dict[str, object],
+) -> dict[str, object]:
+    report = package.report
+    return _without_empty(
+        {
+            "type": "Package",
+            "spdxId": spdx_id,
+            "creationInfo": creation_info,
+            "name": report.project,
+            "packageVersion": report.version,
+            "downloadLocation": report.package_url or "NOASSERTION",
+            "packageUrl": package.purl,
+            "primaryPurpose": "library",
+            "summary": report.summary,
+            "homePage": (
+                report.repository_urls[0]
+                if report.repository_urls
+                else report.package_url
+            ),
+            "verifiedUsing": _spdx3_hashes(package),
+            "externalIdentifier": [
+                {
+                    "type": "ExternalIdentifier",
+                    "externalIdentifierType": "purl",
+                    "identifier": package.purl,
+                }
+            ],
+            "comment": _spdx_trust_comment(package),
+        }
+    )
+
+
+def _spdx3_dependency_package(
+    dependency: Any,
+    spdx_id: str,
+    creation_info: dict[str, object],
+) -> dict[str, object]:
+    purl = package_purl(dependency.project, dependency.version)
+    return _without_empty(
+        {
+            "type": "Package",
+            "spdxId": spdx_id,
+            "creationInfo": creation_info,
+            "name": dependency.project,
+            "packageVersion": dependency.version,
+            "downloadLocation": dependency.package_url or "NOASSERTION",
+            "packageUrl": purl,
+            "primaryPurpose": "library",
+            "externalIdentifier": [
+                {
+                    "type": "ExternalIdentifier",
+                    "externalIdentifierType": "purl",
+                    "identifier": purl,
+                }
+            ],
+            "comment": (
+                f"trustcheck:recommendation={dependency.recommendation}\n"
+                f"trustcheck:dependency:depth={dependency.depth}"
+            ),
+        }
+    )
+
+
+def _spdx3_relationship(
+    namespace: str,
+    from_id: str,
+    relationship_type: str,
+    to_id: str,
+    creation_info: dict[str, object],
+) -> dict[str, object]:
+    return {
+        "type": "Relationship",
+        "spdxId": (
+            f"{namespace}#SPDXRef-Relationship-"
+            f"{_stable_digest(from_id, relationship_type, to_id)[:16]}"
+        ),
+        "creationInfo": creation_info,
+        "from": from_id,
+        "relationshipType": relationship_type,
+        "to": [to_id],
+    }
+
+
+def _spdx3_annotations(
+    package: ExportPackage,
+    spdx_id: str,
+    creation_info: dict[str, object],
+) -> list[dict[str, object]]:
+    namespace = spdx_id.split("#", 1)[0]
+    return [
+        _spdx3_annotation(
+            namespace,
+            spdx_id,
+            annotation["comment"],
+            creation_info,
+        )
+        for annotation in _spdx_annotations(
+            package,
+            spdx_id,
+            str(creation_info["created"]),
+        )
+    ]
+
+
+def _spdx3_annotation(
+    namespace: str,
+    subject_id: str,
+    comment: object,
+    creation_info: dict[str, object],
+) -> dict[str, object]:
+    return {
+        "type": "Annotation",
+        "spdxId": (
+            f"{namespace}#SPDXRef-Annotation-"
+            f"{_stable_digest(subject_id, str(comment))[:16]}"
+        ),
+        "creationInfo": creation_info,
+        "subject": subject_id,
+        "annotationType": "other",
+        "statement": str(comment),
+    }
+
+
 def _spdx_package(
     package: ExportPackage,
     spdx_id: str,
@@ -1501,7 +1764,8 @@ def _spdx_annotations(
         (
             f"{spdx_id}:trustcheck:malicious-package-heuristic:{finding.code}:"
             f"{finding.severity}:{finding.confidence}:{finding.score}:"
-            f"{finding.message}:not-proof-of-malware"
+            f"rule={finding.rule_version}:estimated_fpr={finding.false_positive_rate}:"
+            f"threshold={finding.score_threshold}:{finding.message}:not-proof-of-malware"
         )
         for finding in report.malicious_package.findings
     )
@@ -1580,7 +1844,10 @@ def _spdx_trust_comment(package: ExportPackage) -> str:
         (
             f"trustcheck:malicious-package-heuristic:{finding.code}="
             f"{finding.severity};confidence={finding.confidence};"
-            f"score={finding.score};message={finding.message}"
+            f"score={finding.score};rule={finding.rule_version};"
+            f"estimated_fpr={finding.false_positive_rate};"
+            f"threshold={finding.score_threshold};"
+            f"message={finding.message}"
         )
         for finding in report.malicious_package.findings
     )
@@ -1780,8 +2047,8 @@ def _markdown_document(
                     "",
                     f"> {_markdown_escape(report.malicious_package.disclaimer)}",
                     "",
-                    "| Finding | Severity | Confidence | Score | Location |",
-                    "| --- | --- | --- | --- | --- |",
+                    "| Finding | Severity | Confidence | Score | Rule | Estimated FPR | Location |",
+                    "| --- | --- | --- | --- | --- | --- | --- |",
                 ]
             )
             for finding in report.malicious_package.findings:
@@ -1797,6 +2064,8 @@ def _markdown_document(
                     f"{_markdown_escape(finding.severity)} | "
                     f"{_markdown_escape(finding.confidence)} | "
                     f"{finding.score} | "
+                    f"{_markdown_escape(finding.rule_version)} | "
+                    f"{_optional_number(finding.false_positive_rate)} | "
                     f"{_markdown_escape(location)} |"
                 )
         artifacts = _all_artifacts(package)
@@ -1972,6 +2241,23 @@ def _spdx_checksums(
     )
 
 
+def _spdx3_hashes(package: ExportPackage) -> list[dict[str, str]]:
+    return [
+        {
+            "type": "Hash",
+            "algorithm": algorithm,
+            "hashValue": digest,
+        }
+        for algorithm, digest in _spdx_checksums(package)
+    ]
+
+
+def _cyclonedx_namespace(spec_version: str) -> str:
+    if spec_version == "1.7":
+        return CYCLONEDX_17_NAMESPACE
+    return CYCLONEDX_NAMESPACE
+
+
 def _cyclonedx_hash_name(algorithm: str) -> str | None:
     names = {
         "md5": "MD5",
@@ -2102,6 +2388,10 @@ def _spdx_id(project: str, version: str) -> str:
     return f"SPDXRef-Package-{token}-{_stable_digest(project, version)[:10]}"
 
 
+def _spdx3_id(namespace: str, project: str, version: str) -> str:
+    return f"{namespace}#{_spdx_id(project, version)}"
+
+
 def _sarif_uri(value: str) -> str:
     if re.match(r"^[A-Za-z]:[\\/]", value):
         return value.replace("\\", "/")
@@ -2172,94 +2462,18 @@ def _dedupe_dicts(
     return result
 
 
+def _dedupe_object_dicts(
+    values: Sequence[Mapping[str, object]],
+) -> list[dict[str, object]]:
+    seen: set[str] = set()
+    result: list[dict[str, object]] = []
+    for value in values:
+        key = json.dumps(value, sort_keys=True, separators=(",", ":"))
+        if key not in seen:
+            seen.add(key)
+            result.append(dict(value))
+    return result
+
+
 def _json_text(value: object) -> str:
     return json.dumps(value, indent=2, sort_keys=True)
-
-
-def _xml_tag(name: str) -> str:
-    return f"{{{CYCLONEDX_NAMESPACE}}}{name}"
-
-
-def _xml_text(parent: _XmlElement, name: str, value: str) -> None:
-    element = _XmlTree.SubElement(parent, _xml_tag(name))
-    element.text = value
-
-
-def _xml_properties(
-    parent: _XmlElement,
-    properties: object,
-) -> None:
-    if not isinstance(properties, list) or not properties:
-        return
-    properties_element = _XmlTree.SubElement(
-        parent,
-        _xml_tag("properties"),
-    )
-    for item in properties:
-        if not isinstance(item, Mapping):
-            continue
-        property_element = _XmlTree.SubElement(
-            properties_element,
-            _xml_tag("property"),
-            {"name": str(item.get("name") or "trustcheck:property")},
-        )
-        property_element.text = str(item.get("value") or "")
-
-
-def _serialize_xml_element(
-    element: _XmlElement,
-    *,
-    level: int,
-    is_root: bool,
-) -> str:
-    indentation = "  " * level
-    tag = _xml_local_name(element.tag)
-    attributes = dict(element.attributes)
-    if is_root:
-        attributes = {"xmlns": CYCLONEDX_NAMESPACE, **attributes}
-    rendered_attributes = "".join(
-        f' {name}="{_xml_escape(value, attribute=True)}"'
-        for name, value in attributes.items()
-    )
-    if not element.children:
-        if element.text is None:
-            return f"{indentation}<{tag}{rendered_attributes} />"
-        return (
-            f"{indentation}<{tag}{rendered_attributes}>"
-            f"{_xml_escape(element.text)}</{tag}>"
-        )
-    children = "\n".join(
-        _serialize_xml_element(child, level=level + 1, is_root=False)
-        for child in element.children
-    )
-    text = _xml_escape(element.text) if element.text is not None else ""
-    return (
-        f"{indentation}<{tag}{rendered_attributes}>{text}\n"
-        f"{children}\n"
-        f"{indentation}</{tag}>"
-    )
-
-
-def _xml_local_name(tag: str) -> str:
-    if tag.startswith("{"):
-        _, _, local_name = tag.partition("}")
-        return local_name
-    return tag
-
-
-def _xml_escape(value: object, *, attribute: bool = False) -> str:
-    sanitized = "".join(
-        character
-        for character in str(value)
-        if _is_xml_character(ord(character))
-    )
-    return html_escape(sanitized, quote=attribute)
-
-
-def _is_xml_character(codepoint: int) -> bool:
-    return (
-        codepoint in {0x09, 0x0A, 0x0D}
-        or 0x20 <= codepoint <= 0xD7FF
-        or 0xE000 <= codepoint <= 0xFFFD
-        or 0x10000 <= codepoint <= 0x10FFFF
-    )

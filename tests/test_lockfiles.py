@@ -8,10 +8,12 @@ from unittest.mock import patch
 
 from packaging.requirements import Requirement
 
+from trustcheck.lockfile_parsers import FunctionLockfileParser, select_lockfile_parser
 from trustcheck.lockfiles import (
     LockedPackage,
     LockfileResolution,
     _clean_requirement_entry,
+    _evaluate_marker,
     _exact_requirement_version,
     _filename_from_location,
     _hash_table,
@@ -38,6 +40,8 @@ from trustcheck.lockfiles import (
 )
 from trustcheck.resolver import ArtifactReference
 
+ROOT = Path(__file__).parents[1]
+
 
 class LockfileTests(unittest.TestCase):
     def test_supported_lockfile_names_are_case_insensitive(self) -> None:
@@ -49,6 +53,35 @@ class LockfileTests(unittest.TestCase):
         self.assertTrue(is_supported_lockfile(Path("pylock.prod.toml")))
         self.assertFalse(is_supported_lockfile(Path("pylock.bad.name.toml")))
         self.assertFalse(is_supported_lockfile(Path("requirements.txt")))
+
+    def test_lockfile_parser_registry_selects_first_matching_parser(self) -> None:
+        calls: list[str] = []
+
+        def loader(path, extras, groups, environment):
+            del extras, groups, environment
+            calls.append(path.name)
+            return "loaded"
+
+        first = FunctionLockfileParser(
+            name="first",
+            supports_name=lambda name: name.endswith(".lock"),
+            loader=loader,
+        )
+        second = FunctionLockfileParser(
+            name="second",
+            supports_name=lambda name: name == "demo.lock",
+            loader=loader,
+        )
+
+        parser = select_lockfile_parser(Path("demo.lock"), (first, second))
+
+        self.assertIs(parser, first)
+        self.assertEqual(
+            parser.load(Path("demo.lock"), extras=(), groups=(), environment=None),
+            "loaded",
+        )
+        self.assertEqual(calls, ["demo.lock"])
+        self.assertIsNone(select_lockfile_parser(Path("requirements.txt"), (first,)))
 
     def test_load_lockfile_rejects_non_mapping_payload(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -165,6 +198,17 @@ class LockfileTests(unittest.TestCase):
                     expected,
                 )
 
+    def test_benchmark_corpus_pdm_lock_loads(self) -> None:
+        resolution = load_lockfile(ROOT / "benchmarks" / "corpus" / "pdm.lock")
+
+        self.assertEqual(resolution.format, "pdm.lock")
+        self.assertEqual(resolution.versions["urllib3"], "2.2.2")
+        self.assertEqual(resolution.versions["certifi"], "2024.7.4")
+        self.assertEqual(
+            resolution.packages[0].artifacts[0].hashes,
+            (("sha256", "a" * 64),),
+        )
+
     def test_load_pylock_supports_markers_groups_indexes_and_artifacts(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             path = Path(tmpdir) / "pylock.prod.toml"
@@ -223,6 +267,27 @@ class LockfileTests(unittest.TestCase):
         self.assertEqual(
             package.artifacts[0].hashes,
             (("sha256", "a" * 64), ("sha512", "b" * 128)),
+        )
+
+    def test_pylock_set_markers_work_with_older_packaging_versions(self) -> None:
+        environment = _marker_environment({"python_version": "3.12"})
+        environment["extras"] = {"security"}
+        environment["dependency_groups"] = {"dev"}
+
+        self.assertTrue(
+            _evaluate_marker(
+                "python_version >= '3.11' and 'security' in extras "
+                "and 'docs' not in dependency_groups",
+                environment,
+                context="test",
+            )
+        )
+        self.assertFalse(
+            _evaluate_marker(
+                "'security' not in extras or 'test' in dependency_groups",
+                environment,
+                context="test",
+            )
         )
 
     def test_load_pylock_supports_archive_directory_vcs_and_duplicate_artifacts(self) -> None:

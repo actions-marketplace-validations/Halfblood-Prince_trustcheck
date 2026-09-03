@@ -212,6 +212,43 @@ class BenchmarkPublicationTests(unittest.TestCase):
         )
         self.assertNotIn("--no-deps", resolution_command)
 
+    def test_malicious_calibration_manifest_is_versioned_and_unmeasured(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        manifest = json.loads(
+            (root / "benchmarks" / "corpus" / "malicious-calibration.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        case_sets = {case["id"]: case for case in manifest["case_sets"]}
+
+        self.assertEqual(
+            manifest["schema"],
+            "urn:trustcheck:malicious-calibration-corpus:0.1.0",
+        )
+        self.assertEqual(manifest["status"], "seed-unmeasured")
+        self.assertFalse(manifest["measurement_state"]["published_metrics"])
+        self.assertIsNone(manifest["results"])
+        self.assertEqual(
+            set(case_sets),
+            {
+                "known-malicious-pypi-releases",
+                "typosquats",
+                "benign-native-extensions",
+                "benign-powerful-capabilities",
+                "weird-harmless-academic-dev",
+            },
+        )
+        self.assertIn("false_positive_rate", manifest["metric_contract"]["per_rule"])
+        self.assertIn(
+            "confidence_interval_95",
+            manifest["metric_contract"]["score_band_metrics"],
+        )
+        self.assertTrue(
+            manifest["publication_gate"][
+                "forbids_measured_metric_claims_while_unmeasured"
+            ]
+        )
+
     def test_benchmark_reports_memory_requests_recall_and_resolver_correctness(self) -> None:
         root = Path(__file__).resolve().parents[1]
         namespace = runpy.run_path(
@@ -393,6 +430,7 @@ class BenchmarkPublicationTests(unittest.TestCase):
             },
             "corpus": {
                 "version": "2026.06",
+                "package_count": 133,
                 "benchmark_package_count": 123,
             },
             "truth_corpus": {
@@ -428,6 +466,8 @@ class BenchmarkPublicationTests(unittest.TestCase):
                 "trustcheck_only": [],
                 "pip_audit_only": [],
                 "advisory_recall": {"trustcheck": 1.0, "pip_audit": 0.9},
+                "regressions": [],
+                "truth": {"case_count": 123},
             },
             "evidence": {
                 "dependency_resolution": {
@@ -452,6 +492,12 @@ class BenchmarkPublicationTests(unittest.TestCase):
         self.assertEqual(exit_code, 0)
         self.assertLess(updated.index("## Latest benchmark"), updated.index("## Installation"))
         self.assertIn(
+            "Corpus `2026.06` contains 133 entries; this fixed-input `--no-deps` "
+            "comparison covers 123 comparable package entries.",
+            updated,
+        )
+        self.assertNotIn("dependency-resolution", updated)
+        self.assertIn(
             "| trustcheck scan --fast | 2.00 s | 1.23 s | 2.35 s | "
             "100.0 MiB | 12 | 1 |",
             updated,
@@ -468,39 +514,54 @@ class BenchmarkPublicationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "five warm trustcheck samples"):
             namespace["_validate_publishable"](weak)
 
-    def test_benchmark_workflow_publishes_results_through_pull_request(self) -> None:
+    def test_benchmark_workflow_runs_on_demand_weekly_and_after_release(self) -> None:
         root = Path(__file__).resolve().parents[1]
         workflow = (root / ".github" / "workflows" / "benchmarks.yml").read_text(
             encoding="utf-8"
         )
 
-        self.assertIn("push:", workflow)
-        self.assertIn("if: github.actor != 'github-actions[bot]'", workflow)
-        self.assertIn("contents: write", workflow)
-        self.assertIn("pull-requests: write", workflow)
-        self.assertIn("paths-ignore:", workflow)
-        self.assertIn("group: benchmark-results", workflow)
-        self.assertIn("uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10", workflow)
-        self.assertIn("pull_request:", workflow)
-        self.assertIn("if: github.event_name != 'pull_request'", workflow)
-        self.assertIn("--output benchmarks/results/latest.json", workflow)
-        self.assertIn("pip-audit==2.10.1", workflow)
+        self.assertIn("workflow_dispatch:", workflow)
+        self.assertIn("schedule:", workflow)
+        self.assertIn('cron: "23 4 * * 1"', workflow)
+        self.assertIn("workflow_run:", workflow)
+        self.assertIn('workflows: ["Release"]', workflow)
+        self.assertIn("github.event.workflow_run.conclusion == 'success'", workflow)
+        self.assertIn("contents: read", workflow)
+        self.assertNotIn("push:", workflow)
+        self.assertNotIn("pull_request:", workflow)
+        self.assertNotIn("contents: write", workflow)
+        self.assertNotIn("pull-requests: write", workflow)
+        self.assertIn(
+            "group: benchmarks-${{ github.event_name == 'workflow_run' "
+            "&& github.event.workflow_run.head_sha || github.ref }}",
+            workflow,
+        )
+        self.assertIn("uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0", workflow)
+        self.assertIn("persist-credentials: false", workflow)
+        self.assertIn("--output benchmarks/results/${BENCHMARK_RESULT}", workflow)
+        self.assertIn("release-metadata-${{ github.event.workflow_run.head_sha }}", workflow)
+        self.assertIn("artifact_suffix=\"${RELEASE_TAG}-${RELEASE_SHA}\"", workflow)
+        self.assertIn("--requirement requirements/ci.lock", workflow)
+        self.assertIn("--require-hashes", workflow)
+        self.assertIn(
+            "pip-audit==2.10.1",
+            (root / "requirements" / "ci.lock").read_text(encoding="utf-8"),
+        )
         self.assertIn("--iterations 5", workflow)
         self.assertIn("--evidence-iterations 5", workflow)
         self.assertIn("retention-days: 90", workflow)
         self.assertIn("python scripts/update_benchmark_table.py", workflow)
-        self.assertIn("git add README.md benchmarks/results/latest.json", workflow)
-        self.assertIn("git commit -m \"Update benchmark results\"", workflow)
-        self.assertIn('branch="automation/benchmark-results"', workflow)
-        self.assertIn("git push --force-with-lease", workflow)
-        self.assertIn("gh pr create", workflow)
-        self.assertIn("gh pr edit", workflow)
+        self.assertIn("$GITHUB_STEP_SUMMARY", workflow)
+        self.assertNotIn("git add", workflow)
+        self.assertNotIn("git commit", workflow)
+        self.assertNotIn("git push", workflow)
+        self.assertNotIn("gh pr", workflow)
         self.assertNotIn("trustcheck inspect", workflow)
         self.assertLess(
+            workflow.index("name: Present benchmark results"),
             workflow.index(
                 "uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a"
             ),
-            workflow.index("name: Open benchmark result pull request"),
         )
 
 def _report(project: str, version: str) -> TrustReport:
@@ -1684,7 +1745,7 @@ class ResumeScanTests(unittest.TestCase):
                         "requirements.txt",
                         "--format",
                         "json",
-                        "--max-workers",
+                        "--workers",
                         "2",
                         "--resume-state",
                         str(state),
@@ -1706,7 +1767,7 @@ class ResumeScanTests(unittest.TestCase):
                         "requirements.txt",
                         "--format",
                         "json",
-                        "--max-workers",
+                        "--workers",
                         "2",
                         "--resume-state",
                         str(state),
@@ -1810,7 +1871,7 @@ class ResumeScanTests(unittest.TestCase):
 
     def test_cli_runtime_validation_and_callbacks(self) -> None:
         invalid_commands = [
-            ["inspect", "demo", "--max-workers", "0"],
+            ["inspect", "demo", "--workers", "0"],
             ["inspect", "demo", "--format", "missing"],
         ]
         for command in invalid_commands:
@@ -1901,16 +1962,25 @@ class ActionAndServiceExtensionTests(unittest.TestCase):
             ActionSettings.from_environment(
                 {
                     "TRUSTCHECK_ACTION_TARGET": "demo",
-                    "TRUSTCHECK_ACTION_MAX_WORKERS": "bad",
+                    "TRUSTCHECK_ACTION_WORKERS": "bad",
                 }
             )
         with self.assertRaisesRegex(ActionInputError, "between"):
             ActionSettings.from_environment(
                 {
                     "TRUSTCHECK_ACTION_TARGET": "demo",
-                    "TRUSTCHECK_ACTION_MAX_WORKERS": "65",
+                    "TRUSTCHECK_ACTION_WORKERS": "65",
                 }
             )
+        self.assertEqual(
+            ActionSettings.from_environment(
+                {
+                    "TRUSTCHECK_ACTION_TARGET": "demo",
+                    "TRUSTCHECK_ACTION_WORKERS": "-1",
+                }
+            ).max_workers,
+            -1,
+        )
         with self.assertRaisesRegex(ActionInputError, "number"):
             ActionSettings.from_environment(
                 {
@@ -1949,7 +2019,7 @@ class ActionAndServiceExtensionTests(unittest.TestCase):
                 plugin_config="plugins.json",
             )
             arguments = build_cli_arguments(settings, workspace=workspace)
-            self.assertIn("--max-workers", arguments)
+            self.assertIn("--workers", arguments)
             self.assertIn("--advisory-snapshot", arguments)
             self.assertIn("--write-advisory-snapshot", arguments)
             self.assertIn("--max-advisory-age", arguments)
@@ -1984,6 +2054,15 @@ class ActionAndServiceExtensionTests(unittest.TestCase):
                     ),
                     workspace=workspace,
                 )
+            minus_one_arguments = build_cli_arguments(
+                ActionSettings(
+                    target="requirements.txt",
+                    max_workers=-1,
+                ),
+                workspace=workspace,
+            )
+            self.assertIn("--workers", minus_one_arguments)
+            self.assertIn("-1", minus_one_arguments)
 
     def test_nullable_pypi_vulnerability_lists_are_normalized(self) -> None:
         payload = VulnerabilityPayload.model_validate(

@@ -26,17 +26,22 @@ For a selected package version, `trustcheck` can:
 - inspect declared runtime dependencies and summarize the worst-risk dependency in the set
 - scan requirements files, project TOML, PEP 751 `pylock.toml`,
   `Pipfile.lock`, and `uv.lock`, `poetry.lock`, or `pdm.lock`
-- export SARIF 2.1.0, CycloneDX 1.6 JSON/XML, SPDX 2.3 JSON,
-  OpenVEX 0.2.0, Markdown, or native JSON
+- export SARIF 2.1.0, CycloneDX 1.6 or 1.7 JSON/XML, SPDX 2.3 or
+  SPDX 3 JSON, OpenVEX 0.2.0, Markdown, or native JSON
 - statically inspect wheel and sdist contents without importing package code
 - score typosquatting and package-history anomalies, and inspect Python ASTs
   plus PE, ELF, and Mach-O binaries for suspicious capabilities
 - calculate, validate, dry-run, and transactionally apply minimal secure
   dependency upgrades
+- verify and install dependencies in one gate with a temporary local wheelhouse
+  and reproducible lock, report, and attestation evidence
+- prioritize vulnerable packages by observed first-party imports, dependency
+  reachability, test-only usage, development-only usage, and unresolved dynamic
+  imports
 - batch advisory queries, bound concurrent scans, checkpoint interrupted work,
   and use SHA-256 content-addressed offline caches
 - extend advisory, index, artifact, policy, and rendering behavior through
-  explicitly enabled entry-point plugins
+  explicitly enabled experimental entry-point plugins
 - emit a concise human-readable report or structured JSON
 
 ## Install
@@ -55,14 +60,17 @@ Or add the reusable TrustCheck Package Scanner action:
 
 ```yaml
 steps:
-  - uses: actions/checkout@v6
-  - uses: Halfblood-Prince/trustcheck@v1
+  - uses: actions/checkout@v7
+  - uses: Halfblood-Prince/trustcheck@v3
     with:
       target: requirements.txt
       policy: strict
 ```
 
-The action uploads a JSON report and propagates the CLI policy exit code.
+The action asks the CLI for JSON internally, uploads the selected report
+artifact, and propagates the CLI policy exit code. The default artifact is
+`trustcheck-report.txt`; set `format: json` when an integration expects
+`trustcheck-report.json`.
 
 ## Common use cases
 
@@ -103,6 +111,29 @@ Scan every package listed in a requirements-style file for vulnerabilities:
 ```bash
 trustcheck scan -f requirements.txt
 ```
+
+Verify and install only the already-checked artifacts:
+
+```bash
+trustcheck install -r requirements.txt --policy strict
+trustcheck install requests==2.32.5 --require-provenance
+```
+
+The install command resolves the full graph, verifies hashes, provenance,
+advisories, artifact policy, and index origin, writes a lock/report/attestation
+bundle, then invokes pip with `--no-index --find-links` against the temporary
+verified wheelhouse. No package is installed if verification fails.
+
+Prioritize vulnerability alerts by observed source usage:
+
+```bash
+trustcheck impact -f requirements.lock --source .
+```
+
+Impact triage combines vulnerable package reports with static first-party
+imports and resolved dependency edges. It distinguishes directly used,
+transitively reachable, test-only, development-only, not observed, and unknown
+dynamic-loading cases, without claiming that an unobserved package is safe.
 
 Scan dependencies declared in a TOML project file for vulnerabilities:
 
@@ -148,7 +179,7 @@ print(report.to_dict()["report"]["coverage"]["status"])
 print(report.dependency_summary.highest_risk_recommendation)
 ```
 
-Machine-readable reports currently use JSON schema `1.10.0`. The package release
+Machine-readable reports currently use JSON schema `1.12.0`. The package release
 and report schema are versioned independently.
 
 <script
@@ -164,6 +195,14 @@ and report schema are versioned independently.
 - Use [Python API](reference/python-api.md) for programmatic use
 - Use [Compatibility](reference/compatibility.md) for API and JSON stability guarantees
 - Use [Performance and extensibility](reference/performance-extensibility.md) for batching, caching, snapshots, resume state, and plugins
+- Use [Limitations and data flows](reference/limitations-data-flows.md) for result meanings, privacy behavior, external services, retained data, and experimental feature limits
 - Use [Benchmarks](reference/benchmarks.md) for the reproducible `pip-audit` comparison
+- Use [Malicious-package detection](reference/malicious-package-detection.md) for heuristic scoring and calibration status
 - Use [Trust model and repository matching](reference/trust-model.md) for verification semantics and diagnostics
 - Use [CI integration](guides/ci-integration.md) to wire `trustcheck` into GitHub Actions
+
+## Project support
+
+- Bugs and feature requests: [GitHub Issues](https://github.com/Halfblood-Prince/trustcheck/issues)
+- Sensitive security reports: [GitHub private vulnerability reporting](https://github.com/Halfblood-Prince/trustcheck/security/advisories/new)
+- Security policy: [SECURITY.md](https://github.com/Halfblood-Prince/trustcheck/security/policy)

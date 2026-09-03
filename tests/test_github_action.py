@@ -7,8 +7,11 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
+import trustcheck.github_action as action_mod
+from trustcheck.action_options import ACTION_INPUTS, RUNTIME_ACTION_INPUTS
 from trustcheck.cli import EXIT_DATA_ERROR, EXIT_OK, EXIT_POLICY_FAILURE, EXIT_USAGE
 from trustcheck.contract import JSON_SCHEMA_VERSION
 from trustcheck.github_action import (
@@ -52,6 +55,44 @@ def complete_report_payload(
     }
 
 
+def action_yaml_inputs() -> dict[str, dict[str, str]]:
+    inputs: dict[str, dict[str, str]] = {}
+    current: str | None = None
+    in_inputs = False
+    for line in Path("action.yml").read_text(encoding="utf-8").splitlines():
+        if line == "inputs:":
+            in_inputs = True
+            continue
+        if in_inputs and line and not line.startswith(" "):
+            break
+        if not in_inputs:
+            continue
+        match = re.match(r"^  ([a-z0-9-]+):$", line)
+        if match:
+            current = match.group(1)
+            inputs[current] = {}
+            continue
+        field = re.match(r"^    ([a-z-]+):\s*(.*)$", line)
+        if current is not None and field:
+            raw_value = field.group(2).strip()
+            inputs[current][field.group(1)] = raw_value.strip('"')
+    return inputs
+
+
+def action_runtime_environment_variables() -> tuple[str, ...]:
+    action = Path("action.yml").read_text(encoding="utf-8")
+    run_step = action.split("- name: Run trustcheck", maxsplit=1)[1]
+    env_block = run_step.split("run: python -m trustcheck.github_action", maxsplit=1)[0]
+    return tuple(re.findall(r"^\s+(TRUSTCHECK_ACTION_[A-Z0-9_]+):", env_block, re.M))
+
+
+def documented_action_inputs() -> tuple[str, ...]:
+    document = Path("docs/guides/ci-integration.md").read_text(encoding="utf-8")
+    table = document.split("| `target` |", maxsplit=1)[1].split("## Outputs", maxsplit=1)[0]
+    rows = re.findall(r"^\| `([^`]+)` \|", "| `target` |" + table, re.M)
+    return tuple(rows)
+
+
 class GitHubActionTests(unittest.TestCase):
     def test_package_target_maps_all_supported_inputs_to_cli(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -72,6 +113,7 @@ class GitHubActionTests(unittest.TestCase):
                 extra_index_urls=("https://pypi.org/simple",),
                 keyring_provider="subprocess",
                 allow_dependency_confusion=True,
+                allow_insecure_index=True,
                 trusted_projects=("requests", "internal-sdk"),
                 sandbox="container",
                 sandbox_image=(
@@ -99,6 +141,7 @@ class GitHubActionTests(unittest.TestCase):
         self.assertIn("--keyring-provider", arguments)
         self.assertIn("subprocess", arguments)
         self.assertIn("--allow-dependency-confusion", arguments)
+        self.assertIn("--allow-insecure-index", arguments)
         self.assertEqual(arguments.count("--trusted-project"), 2)
         self.assertIn("internal-sdk", arguments)
         self.assertIn("--sandbox", arguments)
@@ -284,12 +327,14 @@ class GitHubActionTests(unittest.TestCase):
                 workspace=workspace,
             )
 
-            payload = json.loads(result.report_path.read_text(encoding="utf-8"))
+            rendered = result.report_path.read_text(encoding="utf-8")
 
         self.assertEqual(result.exit_code, EXIT_USAGE)
         self.assertEqual(result.recommendation, "error")
         self.assertFalse(result.policy_passed)
-        self.assertIn("mutually exclusive", payload["action_error"]["message"])
+        self.assertEqual(result.report_path.name, "trustcheck-report.txt")
+        self.assertIn("trustcheck action error", rendered)
+        self.assertIn("mutually exclusive", rendered)
 
     def test_build_cli_arguments_rejects_invalid_target_combinations(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -335,6 +380,11 @@ class GitHubActionTests(unittest.TestCase):
                 workspace=workspace,
             )
             self.assertIn("--with-deps", arguments)
+            with self.assertRaisesRegex(ActionInputError, "sandbox"):
+                build_cli_arguments(
+                    ActionSettings(target="sampleproject", sandbox="invalid"),
+                    workspace=workspace,
+                )
             self.assertEqual(
                 _resolve_workspace_path(str(dependency_file.resolve()), workspace),
                 dependency_file.resolve(),
@@ -398,7 +448,12 @@ class GitHubActionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             workspace = Path(tmpdir)
             result = run_action(
-                ActionSettings(target="blocked-package", policy="strict"),
+                ActionSettings(
+                    target="blocked-package",
+                    policy="strict",
+                    output_format="json",
+                    report_path="trustcheck-report.json",
+                ),
                 workspace=workspace,
                 runner=failing_runner,
             )
@@ -477,6 +532,204 @@ class GitHubActionTests(unittest.TestCase):
             ("error", False),
         )
 
+    def test_action_text_rendering_and_input_parser_edge_cases(self) -> None:
+        action_error = action_mod._render_text_payload(
+            {
+                "action_error": {
+                    "target": "demo",
+                    "exit_code": EXIT_USAGE,
+                    "message": "bad input",
+                }
+            },
+            exit_code=EXIT_USAGE,
+        )
+        self.assertIn("trustcheck action error", action_error)
+        self.assertIn("bad input", action_error)
+
+        report = action_mod._render_fallback_text_payload(
+            {
+                "report": {
+                    "project": "demo",
+                    "version": "1.0.0",
+                    "recommendation": "review-required",
+                    "policy": {"passed": True},
+                }
+            },
+            exit_code=EXIT_OK,
+        )
+        self.assertIn("trustcheck report for demo 1.0.0", report)
+        self.assertIn("policy: passed", report)
+        report_without_version = action_mod._render_fallback_text_payload(
+            {
+                "report": {
+                    "project": "demo",
+                    "recommendation": "verified",
+                    "policy": {"passed": False},
+                }
+            },
+            exit_code=EXIT_DATA_ERROR,
+        )
+        self.assertIn("trustcheck report for demo", report_without_version)
+        self.assertNotIn("demo 1.0.0", report_without_version)
+
+        vulnerabilities = action_mod._render_fallback_text_payload(
+            {
+                "project": "demo",
+                "version": "1.0.0",
+                "package_url": "pkg:pypi/demo@1.0.0",
+                "vulnerabilities": [
+                    {"id": "CVE-1", "summary": "first"},
+                    "ignored",
+                ],
+            },
+            exit_code=EXIT_DATA_ERROR,
+        )
+        self.assertIn("count: 2", vulnerabilities)
+        self.assertIn("CVE-1: first", vulnerabilities)
+
+        generic = action_mod._render_fallback_text_payload(
+            {"unexpected": True},
+            exit_code=EXIT_DATA_ERROR,
+        )
+        self.assertIn("recommendation: error", generic)
+        single_report = action_mod._render_text_payload(
+            complete_report_payload(),
+            exit_code=EXIT_OK,
+        )
+        self.assertIn("sampleproject", single_report)
+        scan_report = action_mod._render_text_payload(
+            {
+                "schema_version": JSON_SCHEMA_VERSION,
+                "file": "requirements.txt",
+                "reports": [complete_report_payload()["report"]],
+                "failures": [],
+                "remediation": {
+                    "status": "planned",
+                    "upgrades": [{"project": "demo"}],
+                },
+            },
+            exit_code=EXIT_OK,
+        )
+        self.assertIn("requirements.txt", scan_report)
+        self.assertIn("remediation:", scan_report)
+        with patch.object(
+            action_mod,
+            "export_packages_from_payload",
+            return_value=(
+                [SimpleNamespace(report=object()), SimpleNamespace(report=object())],
+                "source",
+                [],
+            ),
+        ):
+            fallback = action_mod._render_text_payload(
+                {"schema_version": JSON_SCHEMA_VERSION},
+                exit_code=EXIT_DATA_ERROR,
+            )
+        self.assertIn("trustcheck report", fallback)
+        remediation = action_mod._render_remediation_payload_summary(
+            {
+                "status": "planned",
+                "upgrades": [{"project": "demo"}],
+                "patch_files": ["fix.patch", 3],
+            }
+        )
+        self.assertIn("status: planned", remediation)
+        self.assertIn("upgrades: 1", remediation)
+        self.assertIn("fix.patch", remediation)
+        unknown_remediation = action_mod._render_remediation_payload_summary(
+            {
+                "status": 3,
+                "upgrades": "bad",
+                "patch_files": [],
+            }
+        )
+        self.assertIn("status: unknown", unknown_remediation)
+        self.assertNotIn("upgrades:", unknown_remediation)
+        self.assertEqual(action_mod._render_remediation_payload_summary(None), "")
+
+        with self.assertRaisesRegex(ValueError, "unsupported output format"):
+            action_mod._render_report_artifact("unknown", {}, exit_code=EXIT_OK)
+
+        self.assertEqual(action_mod._parse_multi_value("one two\nthree"), ("one", "two", "three"))
+        with patch.object(
+            action_mod,
+            "RUNTIME_ACTION_INPUTS",
+            (
+                action_mod.ActionInputSpec("ignored", None, "ignored input"),
+                *RUNTIME_ACTION_INPUTS,
+            ),
+        ):
+            self.assertEqual(
+                ActionSettings.from_environment(
+                    {"TRUSTCHECK_ACTION_TARGET": "sampleproject"}
+                ).target,
+                "sampleproject",
+            )
+        for overrides, message in (
+            ({"output_format": "unknown"}, "format"),
+            ({"remediation": "unknown"}, "remediation"),
+            ({"sandbox": "unknown"}, "sandbox"),
+        ):
+            def fake_parse(spec, raw_value, overrides=overrides):
+                del raw_value
+                if spec.field == "target":
+                    return "sampleproject"
+                return overrides.get(spec.field, spec.default)
+
+            with self.subTest(message=message), patch.object(
+                action_mod,
+                "_parse_action_input",
+                side_effect=fake_parse,
+            ), self.assertRaisesRegex(ActionInputError, message):
+                ActionSettings.from_environment(
+                    {"TRUSTCHECK_ACTION_TARGET": "sampleproject"}
+                )
+        args = build_cli_arguments(
+            ActionSettings(
+                target="sampleproject",
+                allow_unsigned_advisory_snapshot=True,
+            ),
+            workspace=Path.cwd(),
+        )
+        self.assertIn("--allow-unsigned-advisory-snapshot", args)
+        alias_spec = action_mod.ActionInputSpec(
+            "demo",
+            "demo",
+            "demo input",
+            default="fallback",
+            env_aliases=("TRUSTCHECK_DEMO_ALIAS",),
+        )
+        self.assertEqual(
+            action_mod._action_environment_value(
+                {"TRUSTCHECK_DEMO_ALIAS": "aliased"},
+                alias_spec,
+            ),
+            "aliased",
+        )
+        int_spec = action_mod.ActionInputSpec(
+            "count",
+            "count",
+            "count input",
+            default="1",
+            kind="int",
+            minimum=1,
+            maximum=2,
+        )
+        with self.assertRaisesRegex(ActionInputError, "at most 2"):
+            action_mod._parse_int_action_input(int_spec, "3")
+        float_spec = action_mod.ActionInputSpec(
+            "ratio",
+            "ratio",
+            "ratio input",
+            default="1",
+            kind="float",
+            minimum=0,
+            maximum=2,
+        )
+        for value, message in (("bad", "number"), ("0", "positive"), ("3", "at most 2")):
+            with self.subTest(value=value), self.assertRaisesRegex(ActionInputError, message):
+                action_mod._parse_float_action_input(float_spec, value)
+
     def test_main_writes_outputs_summary_and_report_path(self) -> None:
         def passing_runner(arguments):
             print(json.dumps(report_payload()))
@@ -500,17 +753,22 @@ class GitHubActionTests(unittest.TestCase):
 
             outputs = output_path.read_text(encoding="utf-8")
             summary = summary_path.read_text(encoding="utf-8")
+            report = (workspace / "trustcheck-report.txt").read_text(
+                encoding="utf-8"
+            )
 
         self.assertEqual(exit_code, EXIT_OK)
         self.assertIn("recommendation=verified", outputs)
         self.assertIn("policy-passed=true", outputs)
         self.assertIn("report-path=", outputs)
+        self.assertIn("trustcheck-report.txt", outputs)
         self.assertIn("exit-code=0", outputs)
         self.assertIn("remediation-status=not-requested", outputs)
         self.assertIn("applied-fixes=0", outputs)
         self.assertIn("patch-path=", outputs)
         self.assertIn("pr-url=", outputs)
         self.assertIn("Policy: **passed**", summary)
+        self.assertIn("trustcheck report", report)
         self.assertIn("recommendation: verified", stdout.getvalue())
 
     def test_main_uses_process_environment_and_json_rendering(self) -> None:
@@ -612,6 +870,32 @@ class GitHubActionTests(unittest.TestCase):
         self.assertIn('exit "$TRUSTCHECK_EXIT_CODE"', action)
         self.assertIn("default: strict", action)
         self.assertIn("sandbox-image:", action)
+        self.assertIn("TRUSTCHECK_ACTION_REF: ${{ github.action_ref }}", action)
+        self.assertIn('action_ref="${TRUSTCHECK_ACTION_REF:-}"', action)
+        self.assertIn("SETUPTOOLS_SCM_PRETEND_VERSION", action)
+        self.assertIn("SETUPTOOLS_SCM_PRETEND_VERSION_FOR_TRUSTCHECK", action)
+
+    def test_action_option_schema_matches_action_metadata_and_docs(self) -> None:
+        inputs = action_yaml_inputs()
+        expected_names = tuple(spec.name for spec in ACTION_INPUTS)
+        self.assertEqual(tuple(inputs), expected_names)
+        for spec in ACTION_INPUTS:
+            with self.subTest(input=spec.name):
+                self.assertTrue(inputs[spec.name]["description"])
+                self.assertEqual(
+                    inputs[spec.name].get("required", "false"),
+                    str(spec.required).lower(),
+                )
+                if spec.action_default is None:
+                    self.assertNotIn("default", inputs[spec.name])
+                else:
+                    self.assertEqual(inputs[spec.name].get("default", ""), spec.action_default)
+
+        self.assertEqual(
+            action_runtime_environment_variables(),
+            tuple(spec.environment_name for spec in RUNTIME_ACTION_INPUTS),
+        )
+        self.assertEqual(documented_action_inputs(), expected_names)
 
     def test_all_external_actions_are_commit_pinned(self) -> None:
         files = [Path("action.yml"), *Path(".github/workflows").glob("*.yml")]
@@ -635,10 +919,10 @@ class GitHubActionTests(unittest.TestCase):
 
     def test_composite_action_uses_hash_locked_installation(self) -> None:
         action = Path("action.yml").read_text(encoding="utf-8")
-        lock = Path("requirements-action.lock").read_text(encoding="utf-8")
+        lock = Path("requirements/action.lock").read_text(encoding="utf-8")
 
         self.assertIn("--require-hashes", action)
-        self.assertIn('requirements-action.lock"', action)
+        self.assertIn('requirements/action.lock"', action)
         self.assertIn("--no-build-isolation", action)
         self.assertIn("--no-deps", action)
         for dependency in (
@@ -679,6 +963,9 @@ class GitHubActionTests(unittest.TestCase):
         self.assertNotIn("target_commitish:", workflow)
         self.assertIn("Validate stable release version", workflow)
         self.assertIn("action_major_tag:", workflow)
+        self.assertIn('version="${TAG_NAME#v}"', workflow)
+        self.assertIn('IFS=. read -r major minor patch extra <<< "$version"', workflow)
+        self.assertIn('echo "major_tag=v${major}" >> "$GITHUB_OUTPUT"', workflow)
         self.assertIn("needs['verify-tag'].outputs.action_major_tag", workflow)
         self.assertIn("publish-github-action:", workflow)
         self.assertIn("Publish moving major action tag", workflow)
@@ -686,6 +973,8 @@ class GitHubActionTests(unittest.TestCase):
         self.assertIn("--method PATCH", workflow)
         self.assertIn("-F force=true", workflow)
         self.assertIn("--method POST", workflow)
+        self.assertIn("for attempt in {1..5}", workflow)
+        self.assertIn("sleep 2", workflow)
         self.assertIn("Immutable: `uses: Halfblood-Prince/trustcheck@", workflow)
         self.assertIn("Compatible major: `uses: Halfblood-Prince/trustcheck@", workflow)
         self.assertIn("secrets.RELEASE_TOKEN || github.token", workflow)
@@ -857,6 +1146,13 @@ class GitHubActionTests(unittest.TestCase):
         self.assertIn("Pull request:", rendered_summary)
 
     def test_environment_derives_report_extension_from_format(self) -> None:
+        text = ActionSettings.from_environment(
+            {
+                "TRUSTCHECK_ACTION_TARGET": "sampleproject",
+            }
+        )
+        self.assertEqual(text.report_path, "trustcheck-report.txt")
+
         settings = ActionSettings.from_environment(
             {
                 "TRUSTCHECK_ACTION_TARGET": "sampleproject",
@@ -866,6 +1162,15 @@ class GitHubActionTests(unittest.TestCase):
 
         self.assertEqual(settings.report_path, "trustcheck-report.cdx.xml")
         self.assertEqual(settings.sandbox, "strict")
+
+        spdx3 = ActionSettings.from_environment(
+            {
+                "TRUSTCHECK_ACTION_TARGET": "sampleproject",
+                "TRUSTCHECK_ACTION_FORMAT": "spdx-3-json",
+            }
+        )
+        self.assertEqual(spdx3.report_path, "trustcheck-report.spdx3.json")
+
         with self.assertRaisesRegex(ActionInputError, "format"):
             ActionSettings.from_environment(
                 {

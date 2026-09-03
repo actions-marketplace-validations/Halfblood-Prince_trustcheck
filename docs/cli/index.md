@@ -25,18 +25,37 @@ Installed environment scan:
 trustcheck environment --path .venv/lib/python3.12/site-packages
 ```
 
+Dependency update trust diff:
+
+```bash
+trustcheck diff requirements-old.lock requirements-new.lock
+trustcheck diff --base origin/main --head HEAD --github-pr
+```
+
 Show the installed package and report schema versions:
 
 ```bash
 trustcheck --version
 ```
 
+Check local resolver, index, and provenance-verification prerequisites:
+
+```bash
+trustcheck doctor
+```
+
+`doctor` verifies that the selected Python can run `python -m pip`, reports
+unsupported pip versions, detects externally managed Python installs, checks
+resolver sandbox runtime availability, and validates that any configured
+container resolver image is pinned by digest.
+
 ## Core flags
 
 - `--version`: inspect a specific release instead of the latest project version
 - `--expected-repo`: require repository evidence to match an expected GitHub or GitLab repository
 - `--format FORMAT`: choose `text`, `json`, `sarif`, `cyclonedx-json`,
-  `cyclonedx-xml`, `spdx-json`, `openvex`, or `markdown`
+  `cyclonedx-xml`, `cyclonedx-1.7-json`, `cyclonedx-1.7-xml`, `spdx-json`,
+  `spdx-3-json`, `openvex`, or `markdown`
 - `--output-file PATH`: write the rendered report to a file and suppress stdout
 - `--verbose`: include per-file provenance, digest, publisher, and note fields in text output
 - `--with-osv`: query the public OSV API
@@ -47,6 +66,13 @@ trustcheck --version
 - `--with-deps`: inspect direct runtime dependencies and summarize the highest-risk dependency
 - `--with-transitive-deps`: inspect direct and transitive runtime dependencies recursively
 - `--inspect-artifacts`: statically inspect downloaded wheels and sdists
+- `--dynamic-analysis`: experimental; run bounded install analysis for
+  downloaded artifacts in a disposable Docker container with no network, a
+  non-root user, digest-pinned image policy, and strict CPU/RAM/PID/time limits
+- `--dynamic-python 3.11|3.12|3.13|3.14`: select the bounded-analysis Python
+  profile; profiles without a configured analyzer image fail as unsupported
+- `--dynamic-image IMAGE@sha256:DIGEST`: override the analyzer image with an
+  explicit digest-pinned image
 - `scan --fast`: resolve dependencies and query advisories only (default)
 - `scan --standard`: add provenance for artifacts in the selected scope
 - `scan --full`: add static, native-binary, release-history, and heuristic analysis
@@ -61,6 +87,11 @@ trustcheck --version
   publishers to belong to an approved organization; repeatable
 - `inspect -f <filename>`: inspect every package in a requirements, project TOML, or supported lockfile without vulnerability checks
 - `scan -f <filename>`: scan every package in a requirements, project TOML, or supported lockfile using the selected scan profile
+- `diff OLD_FILE NEW_FILE`: review only dependency graph entries whose
+  version, source, or index origin changed
+- `diff --base REF --head REF --github-pr`: discover changed dependency files
+  from Git refs, compare the base and head bytes, and optionally post Markdown
+  with `--comment`
 - `environment`: inspect exact distributions installed in the active
   interpreter, or in repeatable `--path` locations
 
@@ -82,11 +113,22 @@ trustcheck --version
   credential provider
 - `--allow-dependency-confusion`: continue after a cross-index name collision
   that has been independently reviewed
+- `--allow-insecure-index`: explicitly allow HTTP package indexes and artifact
+  URLs from those indexes
 
-`--extra-index-url` is secure by default: `trustcheck` checks every resolved
-name independently on each configured index and stops when public and private
-indexes both provide the name. Index credentials are redacted from errors and
-JSON output.
+`--extra-index-url` is secure by default: `trustcheck` requires HTTPS indexes
+unless `--allow-insecure-index` is set, validates artifact URL schemes and
+redirect targets, strips credentials on cross-origin redirects, checks every
+resolved name independently on each configured index, and stops when public and
+private indexes both provide the name. Index credentials are redacted from
+errors and JSON output.
+
+The resolver reports dependency-confusion evidence using explicit resolver
+terminology: pip behaves as a version-priority resolver across configured
+indexes, and index trust order is not enforced by pip. Do not use
+`--allow-dependency-confusion` as an index-priority switch; use it only after
+the intended source index and artifact hashes have been independently
+reviewed.
 
 ## Policy override flags
 
@@ -100,7 +142,8 @@ JSON output.
 
 ## Network and diagnostics flags
 
-- `--config-file PATH`: load network settings from a JSON config file
+- `--config-file PATH`: load JSON, standalone TOML, or `[tool.trustcheck]`
+  settings from `pyproject.toml`
 - `--timeout FLOAT`: set request timeout in seconds
 - `--retries INT`: set transient retry count
 - `--backoff FLOAT`: set retry backoff factor
@@ -132,7 +175,7 @@ trustcheck scan -f requirements.txt --standard
 Run full analysis on the target-compatible install artifact:
 
 ```bash
-trustcheck scan sampleproject --version 4.0.0 --full --max-workers 8
+trustcheck scan sampleproject --version 4.0.0 --full --workers 8
 ```
 
 Review the complete release under strict policy:
@@ -206,6 +249,10 @@ Requirements scans are resolved as complete environments with pip's
 installation-report interface. Nested `-r` requirements, nested `-c`
 constraints, hashes, extras, editable requirements, direct URLs, and VCS
 requirements use pip's own parsing and resolution behavior.
+Trustcheck invokes pip through the supported subprocess CLI,
+`python -m pip`; it does not import or call unsupported `pip._internal`
+modules. Resolver diagnostics require pip `>= 22.2`, the first supported
+compatibility floor for dry-run installation reports.
 
 Apply an additional constraints file and resolve for a target:
 
@@ -236,7 +283,7 @@ trustcheck scan -f requirements.txt --sandbox auto
 | `auto` | Default. Prefer Bubblewrap on Linux, then Docker/Podman; fall back to `strict`. |
 | `container` | Run as UID/GID 65534 in a read-only Docker/Podman container with no capabilities, `no-new-privileges`, bounded PIDs, a temporary cache, and only staged resolver inputs mounted read-only. |
 | `bubblewrap` | On Linux, unshare user, mount, IPC, UTS, cgroup, and PID namespaces; clear the environment; expose system paths and staged resolver inputs read-only. |
-| `strict` | Reject editable, VCS, source-archive, local non-wheel, and direct non-wheel inputs; use isolated pip configuration, require wheels, and deny child-process creation so unexpected transitive source hooks fail closed. |
+| `strict` | Reject editable, VCS, source-archive, local non-wheel, and direct non-wheel inputs; use isolated pip configuration, require wheels, and inject a temporary `sitecustomize.py` audit guard through a minimal `PYTHONPATH` so unexpected transitive source hooks fail closed. |
 
 Container and Bubblewrap keep network access because dependency resolution must
 reach configured indexes. They stage only requirement and constraint files,
@@ -246,10 +293,14 @@ project workspace, user home, and host pip cache are not mounted.
 resolution unless the configured index provides a target-compatible wheel.
 External keyring helpers are also unavailable in strict mode; use index URL
 credentials or an authenticated index endpoint.
+Container and Bubblewrap are the strong OS-sandbox modes. The strict mode is a
+portable wheel-only fallback for systems where those runtimes are unavailable;
+it constrains resolver inputs and child-process creation, but it is not a
+filesystem or network namespace.
 
-The container backend defaults to a digest-pinned `python:3.13-slim` image.
-Override it with `--sandbox-image IMAGE@sha256:DIGEST`; mutable tags are
-rejected.
+The container backend defaults to
+`python:3.13-slim@sha256:c33f0bc4364a6881bed1ec0cc2665e6c53c87a43e774aaeab88e6f17af105e4f`.
+Override it with `--sandbox-image IMAGE@sha256:DIGEST`; mutable tags are rejected.
 
 Scan dependencies declared in a TOML project file:
 
@@ -272,7 +323,9 @@ Regenerate and validate the exact patch in an isolated project mirror:
 trustcheck scan -f pyproject.toml --with-osv --fix --dry-run
 ```
 
-Apply the validated bytes transactionally:
+Apply the validated bytes transactionally after re-resolution, clean virtualenv
+installation, `pip check`, configured validation commands, and a complete
+rescan:
 
 ```bash
 trustcheck scan -f uv.lock --with-osv --fix
@@ -282,6 +335,13 @@ trustcheck scan -f uv.lock --with-osv --fix
 all secure releases are excluded. `--source-manifest` identifies the roots for
 a generated lockfile. `--max-fix-attempts` bounds branch-and-bound resolution;
 Trustcheck refuses application when the search cannot prove minimality.
+Successful fix runs write a review patch such as `trustcheck-fix.patch`.
+Optional validation commands are read from `[tool.trustcheck.fix]`:
+
+```toml
+[tool.trustcheck.fix]
+test_commands = ["pytest -q", "python -m compileall src"]
+```
 
 `--create-pr` publishes the validated patch through fixed-argument `git` and
 `gh` commands from a temporary worktree. Use `--pr-base`, `--pr-branch`,
@@ -375,6 +435,48 @@ trustcheck scan -f requirements.txt --format markdown \
 See [Industry output formats](../reference/industry-formats.md) for versioned
 standards, field mappings, and CI guidance.
 
+Create and enforce a trust manifest for a dependency file:
+
+```bash
+trustcheck manifest init -f requirements.lock \
+  --output trustcheck.manifest.json
+trustcheck manifest verify -f requirements.lock \
+  --manifest trustcheck.manifest.json
+trustcheck manifest update -f requirements.lock \
+  --manifest trustcheck.manifest.json
+```
+
+`manifest init` records the approved trust baseline for each resolved package.
+`manifest verify` rescans the dependency file with full trust evidence and
+returns exit code `4` when a package is missing from the manifest or regresses
+on repository, owner, Trusted Publisher identity, workflow, SLSA builder, build
+type, provenance coverage, attestation count, package index origin,
+dependency-confusion state, native binaries, dynamic execution, or
+malicious-package heuristic score. `manifest update` refreshes the baseline
+after review while preserving existing package exceptions. Use package-level
+exceptions with `code`, `owner`, `reason`, and `expires` fields to approve a
+temporary violation until an ISO date or datetime.
+
+Review a dependency update without rescanning the unchanged graph:
+
+```bash
+trustcheck diff requirements-old.lock requirements-new.lock
+trustcheck diff requirements-old.lock requirements-new.lock \
+  --manifest trustcheck.manifest.json \
+  --format markdown
+trustcheck diff --base origin/main --head HEAD --github-pr --comment
+```
+
+`diff` compares the old and new dependency graph, then collects full trust
+evidence only for changed packages. It reports new direct and transitive
+packages, new vulnerability or malicious-package signals, provenance loss,
+repository, maintainer, Trusted Publisher, SLSA, license, wheel/sdist, native
+binary, source-type, and package-index origin changes. When `--manifest` is
+provided, the same approved trust baseline is enforced against changed package
+versions. Output formats are `text`, `json`, `markdown`, and `sarif`.
+`--fail-on none|low|med|high` controls the CI exit threshold, and
+`--dependency-file PATH` restricts Git ref mode to one or more known files.
+
 Inspect artifact contents for a package:
 
 ```bash
@@ -389,6 +491,18 @@ extra weight. PE, ELF, and Mach-O files are inspected for imports,
 architecture, signature-record presence, entropy, and embedded payload
 signatures. When combined with dependency inspection, the same static checks
 are applied to inspected dependency artifacts.
+
+`--dynamic-analysis` is the explicit exception: it may execute downloaded
+artifact build and install hooks inside a disposable Docker container using
+`--network none`, a non-root user, a read-only root filesystem, dropped
+capabilities, and bounded CPU, memory, process, and wall-clock limits. It is a
+bounded install analysis, not comprehensive behavioral analysis. The result is
+phased into archive validation, metadata preparation, wheel build, wheel
+installation, and skipped optional probes, with best-effort behavioral evidence.
+It rejects mutable image tags and is never enabled by default. Source builds do
+not ship a generic default analyzer image; until release automation records
+Trustcheck analyzer image digests, use `--dynamic-image IMAGE@sha256:DIGEST`.
+An inconclusive or unsupported analysis is not a clean pass.
 
 Typosquatting, dependency-confusion, ownership, repository, and release-cadence
 heuristics run without `--inspect-artifacts`. Add local reference names with
@@ -414,8 +528,8 @@ resolved versions, index origins, artifact candidates, and hashes are retained
 in machine-readable output.
 
 Package releases and the machine-readable report schema are versioned
-independently. Deep provenance analysis is represented in report schema
-`1.10.0`.
+independently. Deep provenance analysis and malicious-package rule metadata are
+represented in report schema `1.12.0`.
 
 For top-level package analysis, a complete absence of published provenance is typically surfaced as `review-required`. Stronger negative evidence such as failed verification, inconsistent provenance, or known vulnerabilities still drives `high-risk` outcomes.
 

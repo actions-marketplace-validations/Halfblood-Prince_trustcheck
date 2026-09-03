@@ -1,6 +1,6 @@
 [build-system]
 requires = [
-  "setuptools>=80",
+  "setuptools>=83.0.0",
   "setuptools-scm>=10",
   "wheel>=0.46",
 ]
@@ -12,6 +12,8 @@ dynamic = ["version"]
 description = "Package trust and provenance verification for PyPI consumers."
 readme = "README.md"
 requires-python = ">=3.11"
+authors = [{ name = "Halfblood Prince" }]
+maintainers = [{ name = "Halfblood Prince" }]
 keywords = ["pypi", "security", "supply-chain", "provenance", "attestations"]
 license = "LicenseRef-Trustcheck-Personal-Use"
 license-files = ["LICENSE"]
@@ -29,21 +31,27 @@ classifiers = [
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
   "Programming Language :: Python :: 3.14",
+  "Typing :: Typed",
 ]
 dependencies = [
-  "cryptography>=48.0.1,<49",
-  "idna>=3.15,<4",
+  "cryptography>=49.0.0,<50",
   "packaging>=24,<27",
-  "PyJWT>=2.13,<3",
-  "pydantic>=2.10,<3",
-  "sigstore>=4.3,<5",
+  "pydantic>=2.12,<3",
+  "sigstore>=4.4,<5",
   "tomlkit>=0.13,<1",
-  "tuf>=7,<8",
   "urllib3>=2.7,<3",
 ]
 
 [project.optional-dependencies]
 keyring = ["keyring>=25,<27"]
+test = [
+  "build>=1.5,<2",
+  "hypothesis>=6.100,<7",
+  "Pillow>=11,<13",
+  "pytest>=8,<10",
+  "setuptools>=83.0.0",
+  "wheel>=0.46",
+]
 
 [project.scripts]
 trustcheck = "trustcheck.cli:main"
@@ -52,8 +60,9 @@ trustcheck-workspace = "trustcheck.workspace:main"
 
 [project.urls]
 Repository = "https://github.com/Halfblood-Prince/trustcheck"
-Documentation = "https://halfblood-prince.github.io/trustcheck/"
+Documentation = "https://halfblood-prince.github.io/trustcheck/docs/"
 Issues = "https://github.com/Halfblood-Prince/trustcheck/issues"
+Support = "https://github.com/Halfblood-Prince/trustcheck/issues"
 Changelog = "https://github.com/Halfblood-Prince/trustcheck/releases"
 Security = "https://github.com/Halfblood-Prince/trustcheck/security/advisories/new"
 
@@ -64,7 +73,7 @@ package-dir = { "" = "src" }
 where = ["src"]
 
 [tool.setuptools.package-data]
-trustcheck = ["py.typed"]
+trustcheck = ["py.typed", "plugin_schemas/*.json"]
 
 [tool.setuptools_scm]
 version_scheme = "no-guess-dev"
@@ -93,11 +102,18 @@ ignore_missing_imports = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 
+[tool.mutmut]
+source_paths = ["src/"]
+pytest_add_cli_args_test_selection = ["tests/test_property_invariants.py"]
+timeout_multiplier = 20.0
+timeout_constant = 2.0
+
 [tool.coverage.run]
 branch = true
 source = ["trustcheck"]
 
 [tool.coverage.report]
 fail_under = 98
+precision = 2
 show_missing = true
 skip_covered = true

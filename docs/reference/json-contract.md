@@ -14,18 +14,19 @@ interface for a single PyPI package.
 
 ## Current schema identifiers
 
-- `JSON_SCHEMA_VERSION = "1.10.0"`
-- `JSON_SCHEMA_ID = "urn:trustcheck:report:1.10.0"`
+- `JSON_SCHEMA_VERSION = "1.12.0"`
+- `JSON_SCHEMA_ID = "urn:trustcheck:report:1.12.0"`
 
-Package versions and report schema versions are independent. Schema `1.10.0`
-adds interpreted SLSA provenance, expanded consistency and release-drift
-evidence, and verified-publisher organization policy settings.
+Package versions and report schema versions are independent. Schema `1.12.0`
+adds the expanded dynamic-analysis result contract, including phased execution
+status, sandbox mode metadata, failure classification, Python profile details,
+filesystem controls, and structured behavioral evidence.
 
 ## Top-level shape
 
 ```json
 {
-  "schema_version": "1.10.0",
+  "schema_version": "1.12.0",
   "report": {
     "project": "demo",
     "version": "1.2.3",
@@ -139,6 +140,13 @@ evidence, and verified-publisher organization policy settings.
       "artifact_analysis": false,
       "trusted_name_count": 56,
       "findings": [],
+      "score_thresholds": {
+        "low": 1,
+        "elevated": 25,
+        "high": 50,
+        "critical": 75
+      },
+      "rule_thresholds": {},
       "disclaimer": "These findings are heuristic indicators for review, not proof that the package is malicious."
     },
     "dependencies": [
@@ -262,9 +270,29 @@ With `--inspect-artifacts` or `inspect_artifacts=True`, the block includes:
 - metadata mismatches between PyPI, wheel, and sdist evidence
 - `source_files_analyzed` and bounded AST parse errors
 - `heuristic_findings` with category, severity, confidence, score, evidence,
-  source location, and artifact name
+  source location, artifact name, rule version, estimated false-positive prior,
+  and score threshold
 - `native_binaries` with PE, ELF, or Mach-O format, architecture, imports,
   embedded signature presence, entropy, embedded payloads, and parse notes
+
+Every item in `report.files` also contains a `dynamic_analysis` object. It is
+disabled by default. When `--dynamic-analysis` is set, the object records
+bounded install analysis, also described in text output as a sandboxed
+installation probe. The object includes:
+
+- `mode`, `mode_label`, `classification`, and optional `failure_type`
+- selected `python_version` and digest-pinned analyzer `image`
+- Docker sandbox controls, no-network and non-root execution settings, resource
+  limits, read-only root, read-only artifact mount, and private temp filesystem
+- top-level exit code, bounded output excerpts, and any sandbox error
+- phase results for archive validation, metadata preparation, wheel build,
+  wheel installation, optional import probe, and optional entry-point probe
+- behavioral evidence including child processes, executable paths, file writes,
+  outside-location writes, attempted network connections, credential-path
+  access, persistence-like paths, environment changes, and subprocess arguments
+
+`classification: inconclusive` or a phase failure must not be interpreted as a
+clean package. Audit-hook evidence is useful signal, not a sandbox boundary.
 
 ## Malicious-package heuristic fields
 
@@ -274,7 +302,12 @@ normal package inspection; `artifact_analysis` indicates whether
 
 The aggregate `score` is bounded to 0-100 and maps to `none`, `low`,
 `elevated`, `high`, or `critical`. Each finding preserves its own score,
-confidence, evidence, artifact, and best-effort source location.
+confidence, estimated false-positive prior, rule version, score threshold,
+evidence, artifact, and best-effort source location. The JSON field remains
+`false_positive_rate` for schema compatibility, but consumers should display it
+as an estimate until Trustcheck publishes a populated calibration corpus and
+measured metrics. The assessment records the aggregate `score_thresholds` and
+per-rule `rule_thresholds` active when the report was evaluated.
 
 The assessment is deliberately heuristic. Neither a finding nor a high score
 is proof of malware. Consumers must preserve the `heuristic` marker and
@@ -293,7 +326,7 @@ schema = get_json_schema()
 ## Other machine-readable formats
 
 The JSON contract above remains the lossless trustcheck-native envelope.
-Standard exports are available for SARIF 2.1.0, CycloneDX 1.6 JSON/XML,
-SPDX 2.3 JSON, and OpenVEX 0.2.0. See
+Standard exports are available for SARIF 2.1.0, CycloneDX 1.6 and 1.7
+JSON/XML, SPDX 2.3 JSON, SPDX 3 JSON-LD, and OpenVEX 0.2.0. See
 [Industry output formats](industry-formats.md) for their mappings and
 stability guarantees.

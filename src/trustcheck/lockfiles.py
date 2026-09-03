@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import ast
 import json
 import re
 import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib import parse
 
 from packaging.markers import InvalidMarker, Marker, default_environment
@@ -15,10 +16,17 @@ from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.utils import canonicalize_name
 from packaging.version import InvalidVersion, Version
 
+from .lockfile_parsers import FunctionLockfileParser, LockfileParser, select_lockfile_parser
 from .resolver import ArtifactReference
 
 SUPPORTED_LOCKFILES = {"pdm.lock", "pipfile.lock", "poetry.lock", "uv.lock"}
 PYLOCK_NAME = re.compile(r"^pylock(?:\.[^.]+)?\.toml$")
+_MARKER_TOKEN = re.compile(
+    r"(?P<space>\s+)|"
+    r"(?P<string>'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\")|"
+    r"(?P<word>[A-Za-z_][A-Za-z0-9_.-]*)|"
+    r"(?P<other>.)"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,27 +68,17 @@ def load_lockfile(
     groups: Sequence[str] = (),
     environment: Mapping[str, str] | None = None,
 ) -> LockfileResolution:
-    name = path.name.lower()
-    if name == "pipfile.lock":
-        return _load_pipfile_lock(
+    parser = select_lockfile_parser(path, _LOCKFILE_PARSERS)
+    if parser is None:
+        raise ValueError(f"unsupported lockfile format: {path}")
+    return cast(
+        LockfileResolution,
+        parser.load(
             path,
-            groups=groups,
-            environment=environment,
-        )
-
-    payload = _read_toml_lockfile(path)
-    if PYLOCK_NAME.fullmatch(name):
-        return _load_pylock(
-            path,
-            payload,
             extras=extras,
             groups=groups,
             environment=environment,
-        )
-    return _load_legacy_toml_lockfile(
-        path,
-        payload,
-        environment=environment,
+        ),
     )
 
 
@@ -509,6 +507,62 @@ def _load_pipfile_lock(
     )
 
 
+def _load_pipfile_parser(
+    path: Path,
+    extras: Sequence[str],
+    groups: Sequence[str],
+    environment: Mapping[str, str] | None,
+) -> LockfileResolution:
+    del extras
+    return _load_pipfile_lock(path, groups=groups, environment=environment)
+
+
+def _load_pylock_parser(
+    path: Path,
+    extras: Sequence[str],
+    groups: Sequence[str],
+    environment: Mapping[str, str] | None,
+) -> LockfileResolution:
+    payload = _read_toml_lockfile(path)
+    return _load_pylock(
+        path,
+        payload,
+        extras=extras,
+        groups=groups,
+        environment=environment,
+    )
+
+
+def _load_legacy_toml_parser(
+    path: Path,
+    extras: Sequence[str],
+    groups: Sequence[str],
+    environment: Mapping[str, str] | None,
+) -> LockfileResolution:
+    del extras, groups
+    payload = _read_toml_lockfile(path)
+    return _load_legacy_toml_lockfile(path, payload, environment=environment)
+
+
+_LOCKFILE_PARSERS: tuple[LockfileParser, ...] = (
+    FunctionLockfileParser(
+        name="Pipfile.lock",
+        supports_name=lambda name: name == "pipfile.lock",
+        loader=_load_pipfile_parser,
+    ),
+    FunctionLockfileParser(
+        name="pylock.toml",
+        supports_name=lambda name: PYLOCK_NAME.fullmatch(name) is not None,
+        loader=_load_pylock_parser,
+    ),
+    FunctionLockfileParser(
+        name="legacy-toml-lock",
+        supports_name=lambda name: name in SUPPORTED_LOCKFILES,
+        loader=_load_legacy_toml_parser,
+    ),
+)
+
+
 def _pylock_source(
     package: dict[str, Any],
     *,
@@ -904,9 +958,61 @@ def _evaluate_marker(
     context: str,
 ) -> bool:
     try:
-        return Marker(expression).evaluate(environment=dict(environment))
+        compatible_expression = _compatible_set_marker(expression, environment)
+        return Marker(compatible_expression).evaluate(environment=dict(environment))
     except (InvalidMarker, KeyError) as exc:
         raise ValueError(f"invalid environment marker in {context}: {exc}") from exc
+
+
+def _compatible_set_marker(
+    expression: str,
+    environment: Mapping[str, Any],
+) -> str:
+    """Reduce PEP 751 set membership for packaging versions older than 25."""
+    tokens = [
+        (match.lastgroup, match.group(), match.start(), match.end())
+        for match in _MARKER_TOKEN.finditer(expression)
+        if match.lastgroup != "space"
+    ]
+    replacements: list[tuple[int, int, str]] = []
+    index = 0
+    while index < len(tokens):
+        kind, text, start, _ = tokens[index]
+        if kind != "string" or index + 2 >= len(tokens):
+            index += 1
+            continue
+
+        operator = tokens[index + 1][1]
+        variable_index = index + 2
+        if operator == "not" and index + 3 < len(tokens):
+            if tokens[index + 2][1] != "in":
+                index += 1
+                continue
+            operator = "not in"
+            variable_index = index + 3
+        elif operator != "in":
+            index += 1
+            continue
+
+        variable = tokens[variable_index][1]
+        if variable not in {"extras", "dependency_groups"}:
+            index += 1
+            continue
+
+        value = str(ast.literal_eval(text))
+        applies = value in environment[variable]
+        if operator == "not in":
+            applies = not applies
+        comparison = "==" if applies else "!="
+        os_name = repr(str(environment["os_name"]))
+        replacements.append(
+            (start, tokens[variable_index][3], f"os_name {comparison} {os_name}")
+        )
+        index = variable_index + 1
+
+    for start, end, replacement in reversed(replacements):
+        expression = expression[:start] + replacement + expression[end:]
+    return expression
 
 
 def _validate_requires_python(

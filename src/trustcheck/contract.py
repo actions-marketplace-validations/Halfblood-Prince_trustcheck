@@ -12,6 +12,9 @@ from .models import (
     CoverageSummary,
     DependencyInspection,
     DependencySummary,
+    DynamicAnalysisEvidence,
+    DynamicAnalysisPhase,
+    DynamicAnalysisResult,
     FileProvenance,
     HeuristicFinding,
     MaliciousPackageAssessment,
@@ -34,10 +37,10 @@ from .models import (
     VulnerabilitySuppression,
 )
 
-JSON_SCHEMA_VERSION: Final = "1.10.0"
+JSON_SCHEMA_VERSION: Final = "1.12.0"
 JSON_SCHEMA_ID = f"urn:trustcheck:report:{JSON_SCHEMA_VERSION}"
-SchemaVersion: TypeAlias = Literal["1.10.0"]
-DEFAULT_SCHEMA_VERSION: Final[SchemaVersion] = "1.10.0"
+SchemaVersion: TypeAlias = Literal["1.12.0"]
+DEFAULT_SCHEMA_VERSION: Final[SchemaVersion] = "1.12.0"
 
 
 class RiskFlagPayload(BaseModel):
@@ -143,13 +146,28 @@ class HeuristicFindingPayload(BaseModel):
     code: str
     category: str
     severity: str
-    confidence: str
+    confidence: str = Field(
+        description=(
+            "Rule-author-assigned confidence label. This is not yet calibrated "
+            "against a published malicious-package evaluation corpus."
+        )
+    )
     score: int
     message: str
     evidence: list[str] = Field(default_factory=list)
     location: str | None = None
     artifact: str | None = None
     heuristic: bool = True
+    rule_version: str = "1.0"
+    false_positive_rate: float | None = Field(
+        default=None,
+        description=(
+            "Estimated false-positive prior from rule metadata. This field is "
+            "not an empirically measured false-positive rate until a matching "
+            "calibration corpus and benchmark metrics are published."
+        ),
+    )
+    score_threshold: int = 1
 
 
 class NativeBinaryInspectionPayload(BaseModel):
@@ -197,6 +215,71 @@ class ArtifactInspectionPayload(BaseModel):
     error: str | None = None
 
 
+class DynamicAnalysisResultPayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = False
+    executed: bool = False
+    mode: str = "bounded-install-analysis"
+    mode_label: str = "sandboxed installation probe"
+    classification: str = "not-run"
+    failure_type: str | None = None
+    sandbox: str = "docker"
+    warning: str = (
+        "Bounded install analysis executes untrusted package build and install "
+        "hooks in a disposable container. It is never enabled by default and "
+        "does not prove that unobserved behavior is safe."
+    )
+    python_version: str = "3.12"
+    network: str = "none"
+    user: str = "non-root"
+    cpu_limit: str = "1 CPU, 10 CPU seconds"
+    memory_limit: str = "512 MiB"
+    pids_limit: int = 128
+    root_filesystem: str = "read-only"
+    artifact_mount: str = "read-only"
+    temp_filesystem: str = "private tmpfs"
+    timeout_seconds: float = 30.0
+    image: str | None = None
+    command: list[str] = Field(default_factory=list)
+    exit_code: int | None = None
+    stdout: list[str] = Field(default_factory=list)
+    stderr: list[str] = Field(default_factory=list)
+    error: str | None = None
+    phases: list["DynamicAnalysisPhasePayload"] = Field(default_factory=list)
+    evidence: "DynamicAnalysisEvidencePayload" = Field(
+        default_factory=lambda: DynamicAnalysisEvidencePayload()
+    )
+
+
+class DynamicAnalysisPhasePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str
+    status: str = "pending"
+    classification: str = "inconclusive"
+    failure_type: str | None = None
+    exit_code: int | None = None
+    stdout: list[str] = Field(default_factory=list)
+    stderr: list[str] = Field(default_factory=list)
+    error: str | None = None
+
+
+class DynamicAnalysisEvidencePayload(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    child_processes: list[str] = Field(default_factory=list)
+    executable_paths: list[str] = Field(default_factory=list)
+    files_created: list[str] = Field(default_factory=list)
+    files_modified: list[str] = Field(default_factory=list)
+    writes_outside_expected_locations: list[str] = Field(default_factory=list)
+    attempted_network_connections: list[str] = Field(default_factory=list)
+    credential_path_accesses: list[str] = Field(default_factory=list)
+    persistence_attempts: list[str] = Field(default_factory=list)
+    environment_accesses: list[str] = Field(default_factory=list)
+    subprocess_arguments: list[list[str]] = Field(default_factory=list)
+
+
 class FileProvenancePayload(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -212,6 +295,9 @@ class FileProvenancePayload(BaseModel):
     slsa_provenance: list[SlsaProvenancePayload] = Field(default_factory=list)
     error: str | None = None
     artifact: ArtifactInspectionPayload = Field(default_factory=ArtifactInspectionPayload)
+    dynamic_analysis: DynamicAnalysisResultPayload = Field(
+        default_factory=DynamicAnalysisResultPayload
+    )
 
 
 class CoverageSummaryPayload(BaseModel):
@@ -275,6 +361,15 @@ class MaliciousPackageAssessmentPayload(BaseModel):
     artifact_analysis: bool = False
     trusted_name_count: int = 0
     findings: list[HeuristicFindingPayload] = Field(default_factory=list)
+    score_thresholds: dict[str, int] = Field(
+        default_factory=lambda: {
+            "low": 1,
+            "elevated": 25,
+            "high": 50,
+            "critical": 75,
+        }
+    )
+    rule_thresholds: dict[str, int] = Field(default_factory=dict)
     disclaimer: str = (
         "These findings are heuristic indicators for review, not proof that "
         "the package is malicious."
@@ -333,6 +428,15 @@ class PolicyEvaluationPayload(BaseModel):
     allowed_publisher_organizations: list[str] = Field(default_factory=list)
     allow_metadata_only: bool = True
     vulnerability_mode: str = "ignore"
+    malicious_package_thresholds: dict[str, int] = Field(
+        default_factory=lambda: {
+            "low": 1,
+            "elevated": 25,
+            "high": 50,
+            "critical": 75,
+        }
+    )
+    malicious_rule_thresholds: dict[str, int] = Field(default_factory=dict)
     suppressions_applied: int = 0
     suppressions_expired: int = 0
     violations: list[PolicyViolationPayload] = Field(default_factory=list)
@@ -492,6 +596,18 @@ def deserialize_report(payload: Mapping[str, object]) -> TrustReport:
                             HeuristicFinding(**finding)
                             for finding in item["artifact"]["heuristic_findings"]
                         ],
+                    }
+                ),
+                "dynamic_analysis": DynamicAnalysisResult(
+                    **{
+                        **item["dynamic_analysis"],
+                        "phases": [
+                            DynamicAnalysisPhase(**phase)
+                            for phase in item["dynamic_analysis"].get("phases", [])
+                        ],
+                        "evidence": DynamicAnalysisEvidence(
+                            **item["dynamic_analysis"].get("evidence", {})
+                        ),
                     }
                 ),
             }

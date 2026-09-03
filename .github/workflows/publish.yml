@@ -6,9 +6,11 @@ on:
       - "v*.*.*"
 
 permissions:
-  attestations: write
-  contents: write
-  id-token: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
 
 env:
   SETUPTOOLS_SCM_PRETEND_VERSION: ${{ github.ref_name }}
@@ -17,12 +19,14 @@ env:
 jobs:
   verify-tag:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       action_major_tag: ${{ steps.release_version.outputs.major_tag }}
 
     steps:
       - name: Check out repository
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           fetch-depth: 0
           ref: ${{ github.sha }}
@@ -62,27 +66,99 @@ jobs:
           echo "Releasing from commit ${GITHUB_SHA}"
           git rev-parse HEAD
 
-  qa:
+      - name: Write release metadata artifact
+        env:
+          ACTION_MAJOR_TAG: ${{ steps.release_version.outputs.major_tag }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_SHA: ${{ github.sha }}
+        run: |
+          mkdir -p release-metadata
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          tag = os.environ["RELEASE_TAG"]
+          payload = {
+              "tag": tag,
+              "version": tag.removeprefix("v"),
+              "sha": os.environ["RELEASE_SHA"],
+              "action_major_tag": os.environ["ACTION_MAJOR_TAG"],
+          }
+          Path("release-metadata/release-metadata.json").write_text(
+              json.dumps(payload, indent=2, sort_keys=True) + "\n",
+              encoding="utf-8",
+          )
+          PY
+
+      - name: Upload release metadata
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: release-metadata-${{ github.sha }}
+          path: release-metadata/release-metadata.json
+          if-no-files-found: error
+
+  live-integration-freshness:
     needs: verify-tag
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+
+    steps:
+      - name: Require a recent successful live integration run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          latest="$(
+            gh api \
+              --method GET \
+              "repos/${GITHUB_REPOSITORY}/actions/workflows/live-integration.yml/runs" \
+              -f branch=main \
+              -f status=completed \
+              -F per_page=1
+          )"
+          conclusion="$(jq -r '.workflow_runs[0].conclusion // empty' <<< "$latest")"
+          completed_at="$(jq -r '.workflow_runs[0].updated_at // empty' <<< "$latest")"
+          run_url="$(jq -r '.workflow_runs[0].html_url // empty' <<< "$latest")"
+          if [ -z "$completed_at" ]; then
+            echo "No completed live integration run exists on main." >&2
+            exit 1
+          fi
+          age_seconds="$((
+            $(date -u +%s) - $(date -u -d "$completed_at" +%s)
+          ))"
+          if [ "$conclusion" != "success" ] || [ "$age_seconds" -gt 172800 ]; then
+            echo "Latest live integration run is not a recent success: ${run_url}" >&2
+            exit 1
+          fi
+          echo "Using live integration signal from ${completed_at}: ${run_url}"
+
+  qa:
+    needs:
+      - verify-tag
+      - live-integration-freshness
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
 
     steps:
       - name: Check out tagged commit
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           fetch-depth: 0
           ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
 
       - name: Install tooling
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e . mypy ruff
+          python -m pip install --disable-pip-version-check --require-hashes --requirement requirements/ci.lock
+          python -m pip install --disable-pip-version-check --no-build-isolation --no-deps -e .
 
       - name: Run lint
         run: ruff check src tests scripts
@@ -97,41 +173,43 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
         python-version: ["3.11", "3.12", "3.13", "3.14"]
-        exclude:
-          - os: macos-latest
-            python-version: "3.14"
-          - os: windows-latest
-            python-version: "3.14"
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
 
     steps:
       - name: Check out tagged commit
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           fetch-depth: 0
           ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: ${{ matrix.python-version }}
 
       - name: Install test tooling
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e . build pytest
+          python -m pip install --disable-pip-version-check --require-hashes --requirement requirements/ci.lock
+          python -m pip install --disable-pip-version-check --no-build-isolation --no-deps -e .
+          python -m pip check
 
       - name: Run test suite
         run: python -m pytest -q tests
 
       - name: Build package
+        shell: bash
         run: |
           python -m build
           python scripts/verify_release_version.py \
             --tag "$GITHUB_REF_NAME" \
             dist/*.whl \
             dist/*.tar.gz
+
+      - name: Validate distribution artifact contents
+        run: python scripts/validate_distribution_artifacts.py "dist/*.whl" "dist/*.tar.gz"
 
       - name: Prepare package upload directory
         shell: bash
@@ -140,17 +218,8 @@ jobs:
           cp dist/*.whl dist/packages/
           cp dist/*.tar.gz dist/packages/
 
-      - name: Smoke test built wheel
-        shell: bash
-        run: |
-          python -m pip install --force-reinstall --no-deps dist/*.whl
-          trustcheck --help
-
-      - name: Smoke test built sdist
-        shell: bash
-        run: |
-          python -m pip install --force-reinstall --no-deps dist/*.tar.gz
-          trustcheck --help
+      - name: Smoke test built distributions in clean environments
+        run: python scripts/smoke_test_distribution.py "dist/*.whl" "dist/*.tar.gz"
 
       - name: Verify archive build without Git metadata
         shell: bash
@@ -170,24 +239,29 @@ jobs:
   coverage-build:
     needs: matrix-build
     runs-on: ubuntu-latest
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
 
     steps:
       - name: Check out tagged commit
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           fetch-depth: 0
           ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
 
       - name: Install coverage tooling
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e . build pytest pytest-cov coverage cyclonedx-bom
+          python -m pip install --disable-pip-version-check --require-hashes --requirement requirements/ci.lock
+          python -m pip install --disable-pip-version-check --no-build-isolation --no-deps -e .
+          python -m pip check
 
       - name: Run tests with coverage
         run: python -m pytest --cov=trustcheck --cov-report=term-missing --cov-report=xml tests
@@ -200,15 +274,11 @@ jobs:
             dist/*.whl \
             dist/*.tar.gz
 
-      - name: Smoke test built wheel
-        run: |
-          python -m pip install --force-reinstall --no-deps dist/*.whl
-          trustcheck --help
+      - name: Validate distribution artifact contents
+        run: python scripts/validate_distribution_artifacts.py "dist/*.whl" "dist/*.tar.gz"
 
-      - name: Smoke test built sdist
-        run: |
-          python -m pip install --force-reinstall --no-deps dist/*.tar.gz
-          trustcheck --help
+      - name: Smoke test built distributions in clean environments
+        run: python scripts/smoke_test_distribution.py "dist/*.whl" "dist/*.tar.gz"
 
       - name: Verify archive build without Git metadata
         run: |
@@ -224,14 +294,29 @@ jobs:
             -cf - . | tar -xf - -C "$archive_root"
           python -m build --sdist --wheel --outdir "$archive_root/dist" "$archive_root"
 
-      - name: Generate SBOM
-        run: cyclonedx-py environment --output-file dist/trustcheck-sbom.json
+      - name: Generate release SBOMs
+        run: |
+          for artifact in dist/*.whl dist/*.tar.gz; do
+            sbom_env="$(mktemp -d)"
+            python -m venv "$sbom_env"
+            "$sbom_env/bin/python" -m pip install \
+              --disable-pip-version-check \
+              --require-hashes \
+              --requirement requirements/runtime.lock
+            "$sbom_env/bin/python" -m pip install \
+              --disable-pip-version-check \
+              --no-deps \
+              "$artifact"
+            "$sbom_env/bin/python" -m pip uninstall -y pip setuptools wheel || true
+            cyclonedx-py environment "$sbom_env/bin/python" --output-file "${artifact}.cdx.json"
+            rm -rf "$sbom_env"
+          done
 
       - name: Generate checksums
         run: sha256sum dist/* > dist/SHA256SUMS.txt
 
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@a2bbfa25375fe432b6a289bc6b6cd05ecd0c4c32 # v4
+        uses: actions/attest-build-provenance@0f67c3f4856b2e3261c31976d6725780e5e4c373 # v4.1.1
         with:
           subject-path: dist/*
 
@@ -250,6 +335,9 @@ jobs:
   clam-av:
     needs: coverage-build
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
 
     steps:
       - name: Download build artifacts
@@ -296,10 +384,14 @@ jobs:
   snap-qa:
     needs: clam-av
     runs-on: ubuntu-latest
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
 
     steps:
       - name: Check out tagged commit
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           fetch-depth: 0
           ref: ${{ github.sha }}
@@ -392,7 +484,7 @@ jobs:
         run: sha256sum "$SNAP_PATH" > "${SNAP_PATH}.sha256"
 
       - name: Attest snap build provenance
-        uses: actions/attest-build-provenance@a2bbfa25375fe432b6a289bc6b6cd05ecd0c4c32 # v4
+        uses: actions/attest-build-provenance@0f67c3f4856b2e3261c31976d6725780e5e4c373 # v4.1.1
         with:
           subject-path: ${{ steps.snapcraft.outputs.snap }}
 
@@ -408,27 +500,86 @@ jobs:
   build-windows-executable:
     needs: coverage-build
     runs-on: windows-latest
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
 
     steps:
       - name: Check out tagged commit
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           fetch-depth: 0
           ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.12"
 
+      - name: Set standalone release version
+        shell: pwsh
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          $releaseVersion = $env:TAG_NAME.TrimStart("v")
+          "SETUPTOOLS_SCM_PRETEND_VERSION=$releaseVersion" >> $env:GITHUB_ENV
+          "SETUPTOOLS_SCM_PRETEND_VERSION_FOR_TRUSTCHECK=$releaseVersion" >> $env:GITHUB_ENV
+
       - name: Install PyInstaller tooling
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e . "pyinstaller>=6.20,<7"
+          python -m pip install --disable-pip-version-check --require-hashes --requirement requirements/ci.lock
+          python -m pip install --disable-pip-version-check --no-build-isolation --no-deps -e .
+          python -m pip check
 
       - name: Build standalone Windows executable
         run: python scripts/build_standalone.py
+
+      - name: Authenticode sign and RFC 3161 timestamp executable
+        shell: pwsh
+        env:
+          WINDOWS_SIGNING_CERTIFICATE_BASE64: ${{ secrets.WINDOWS_SIGNING_CERTIFICATE_BASE64 }}
+          WINDOWS_SIGNING_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERTIFICATE_PASSWORD }}
+          WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL }}
+        run: |
+          if (-not $env:WINDOWS_SIGNING_CERTIFICATE_BASE64 -or
+              -not $env:WINDOWS_SIGNING_CERTIFICATE_PASSWORD) {
+            throw "Windows Authenticode signing secrets are required for releases."
+          }
+          $timestampUrl = if ($env:WINDOWS_TIMESTAMP_URL) {
+            $env:WINDOWS_TIMESTAMP_URL
+          } else {
+            "https://timestamp.digicert.com"
+          }
+          $certificate = Join-Path $env:RUNNER_TEMP "trustcheck-signing.pfx"
+          $binary = (Resolve-Path "dist\standalone\trustcheck.exe").Path
+          try {
+            [IO.File]::WriteAllBytes(
+              $certificate,
+              [Convert]::FromBase64String($env:WINDOWS_SIGNING_CERTIFICATE_BASE64)
+            )
+            & signtool.exe sign `
+              /fd SHA256 `
+              /td SHA256 `
+              /tr $timestampUrl `
+              /f $certificate `
+              /p $env:WINDOWS_SIGNING_CERTIFICATE_PASSWORD `
+              $binary
+            if ($LASTEXITCODE -ne 0) {
+              throw "Authenticode signing or RFC 3161 timestamping failed."
+            }
+            & signtool.exe verify /pa /all /v $binary
+            if ($LASTEXITCODE -ne 0) {
+              throw "Authenticode verification failed."
+            }
+            $signature = Get-AuthenticodeSignature -FilePath $binary
+            if ($signature.Status -ne "Valid" -or -not $signature.TimeStamperCertificate) {
+              throw "Executable does not have a valid timestamped Authenticode signature."
+            }
+          } finally {
+            Remove-Item -LiteralPath $certificate -Force -ErrorAction SilentlyContinue
+          }
 
       - name: Smoke test and name release executable
         id: executable
@@ -457,6 +608,36 @@ jobs:
           "path=$releasePath" >> $env:GITHUB_OUTPUT
           "name=$releaseName" >> $env:GITHUB_OUTPUT
 
+      - name: Build unsigned Microsoft Store MSIX
+        id: msix
+        shell: pwsh
+        env:
+          EXECUTABLE_PATH: ${{ steps.executable.outputs.path }}
+          MSIX_IDENTITY_NAME: ${{ vars.MSIX_IDENTITY_NAME }}
+          MSIX_PUBLISHER: ${{ vars.MSIX_PUBLISHER }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          if (-not $env:MSIX_IDENTITY_NAME -or -not $env:MSIX_PUBLISHER) {
+            throw "MSIX_IDENTITY_NAME and MSIX_PUBLISHER repository variables are required."
+          }
+          $releaseVersion = $env:TAG_NAME.TrimStart("v")
+          $layout = Join-Path $env:RUNNER_TEMP "trustcheck-msix-layout"
+          $msixName = "trustcheck-$releaseVersion-windows-x86_64-store.msix"
+          $msixPath = Join-Path "release\windows" $msixName
+          python scripts/build_msix_layout.py `
+            --executable $env:EXECUTABLE_PATH `
+            --logo "docs\assets\images\logo.png" `
+            --layout $layout `
+            --version $releaseVersion `
+            --identity-name $env:MSIX_IDENTITY_NAME `
+            --publisher $env:MSIX_PUBLISHER
+          & MakeAppx.exe pack /d $layout /p $msixPath /o
+          if ($LASTEXITCODE -ne 0) {
+            throw "Microsoft Store MSIX packaging failed."
+          }
+          "path=$msixPath" >> $env:GITHUB_OUTPUT
+          "name=$msixName" >> $env:GITHUB_OUTPUT
+
       - name: Generate executable checksum
         shell: pwsh
         env:
@@ -467,10 +648,24 @@ jobs:
           "$hash  $env:EXECUTABLE_NAME" |
             Set-Content -Encoding ascii "$env:EXECUTABLE_PATH.sha256"
 
+      - name: Generate MSIX checksum
+        shell: pwsh
+        env:
+          MSIX_NAME: ${{ steps.msix.outputs.name }}
+          MSIX_PATH: ${{ steps.msix.outputs.path }}
+        run: |
+          $hash = (Get-FileHash $env:MSIX_PATH -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $env:MSIX_NAME" | Set-Content -Encoding ascii "$env:MSIX_PATH.sha256"
+
       - name: Attest executable build provenance
-        uses: actions/attest-build-provenance@a2bbfa25375fe432b6a289bc6b6cd05ecd0c4c32 # v4
+        uses: actions/attest-build-provenance@0f67c3f4856b2e3261c31976d6725780e5e4c373 # v4.1.1
         with:
           subject-path: ${{ steps.executable.outputs.path }}
+
+      - name: Attest MSIX build provenance
+        uses: actions/attest-build-provenance@0f67c3f4856b2e3261c31976d6725780e5e4c373 # v4.1.1
+        with:
+          subject-path: ${{ steps.msix.outputs.path }}
 
       - name: Upload executable for Microsoft Defender scan
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
@@ -479,11 +674,16 @@ jobs:
           path: |
             ${{ steps.executable.outputs.path }}
             ${{ steps.executable.outputs.path }}.sha256
+            ${{ steps.msix.outputs.path }}
+            ${{ steps.msix.outputs.path }}.sha256
           if-no-files-found: error
 
   windows-defender-scan:
     needs: build-windows-executable
     runs-on: windows-latest
+    permissions:
+      actions: read
+      contents: read
 
     steps:
       - name: Download built Windows executable
@@ -599,11 +799,99 @@ jobs:
           path: |
             windows-executable/*.exe
             windows-executable/*.exe.sha256
+            windows-executable/*.msix
+            windows-executable/*.msix.sha256
           if-no-files-found: error
+
+  windows-clean-install:
+    needs: windows-defender-scan
+    runs-on: windows-latest
+    permissions:
+      actions: read
+      contents: read
+
+    steps:
+      - name: Download scanned Windows distributions
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: windows-executable-${{ github.sha }}
+          path: windows-distributions
+
+      - name: Install and smoke test signed executable
+        shell: pwsh
+        run: |
+          $source = Get-ChildItem "windows-distributions" -Filter "*.exe" -File |
+            Select-Object -First 1
+          $signature = Get-AuthenticodeSignature -FilePath $source.FullName
+          if ($signature.Status -ne "Valid" -or -not $signature.TimeStamperCertificate) {
+            throw "Downloaded executable signature or timestamp is invalid."
+          }
+          $installRoot = Join-Path $env:LOCALAPPDATA "Programs\Trustcheck"
+          New-Item -ItemType Directory -Force $installRoot | Out-Null
+          Copy-Item -LiteralPath $source.FullName -Destination "$installRoot\trustcheck.exe"
+          $env:PATH = "$installRoot;$env:PATH"
+          trustcheck --help | Out-Null
+          trustcheck inspect requests | Out-Null
+
+  test-msix-installation:
+    needs: windows-defender-scan
+    runs-on: windows-latest
+    permissions:
+      actions: read
+      contents: read
+
+    steps:
+      - name: Download Microsoft Store MSIX
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: windows-executable-${{ github.sha }}
+          path: windows-distributions
+
+      - name: Test MSIX installation and execution alias
+        shell: pwsh
+        env:
+          MSIX_IDENTITY_NAME: ${{ vars.MSIX_IDENTITY_NAME }}
+          MSIX_PUBLISHER: ${{ vars.MSIX_PUBLISHER }}
+        run: |
+          $msix = Get-ChildItem "windows-distributions" -Filter "*.msix" -File |
+            Select-Object -First 1
+          $certificate = New-SelfSignedCertificate `
+            -Type Custom `
+            -Subject $env:MSIX_PUBLISHER `
+            -KeyUsage DigitalSignature `
+            -CertStoreLocation "Cert:\CurrentUser\My"
+          $plainPassword = [guid]::NewGuid().ToString()
+          $password = ConvertTo-SecureString $plainPassword -AsPlainText -Force
+          $pfx = Join-Path $env:RUNNER_TEMP "trustcheck-msix-test.pfx"
+          $cer = Join-Path $env:RUNNER_TEMP "trustcheck-msix-test.cer"
+          try {
+            Export-PfxCertificate -Cert $certificate -FilePath $pfx -Password $password |
+              Out-Null
+            Export-Certificate -Cert $certificate -FilePath $cer | Out-Null
+            Import-Certificate -FilePath $cer -CertStoreLocation `
+              "Cert:\CurrentUser\TrustedPeople" | Out-Null
+            & signtool.exe sign /fd SHA256 /f $pfx /p $plainPassword $msix.FullName
+            if ($LASTEXITCODE -ne 0) {
+              throw "Disposable MSIX test signing failed."
+            }
+            Add-AppxPackage -Path $msix.FullName
+            trustcheck.exe --help | Out-Null
+            trustcheck.exe inspect requests | Out-Null
+          } finally {
+            Get-AppxPackage -Name $env:MSIX_IDENTITY_NAME | Remove-AppxPackage `
+              -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $pfx, $cer -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath "Cert:\CurrentUser\My\$($certificate.Thumbprint)" `
+              -Force -ErrorAction SilentlyContinue
+          }
 
   publish-pypi:
     needs: coverage-build
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
 
     steps:
       - name: Download build artifacts
@@ -624,22 +912,169 @@ jobs:
           packages-dir: dist/packages
           verbose: true
 
-  publish-github-action:
-    needs:
-      - coverage-build
-      - verify-tag
+  publish-homebrew-tap:
+    needs: publish-pypi
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
 
     steps:
-      - name: Check out released action
-        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6
+      - name: Check out tagged commit
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
 
-      - name: Validate action metadata
-        run: test -f action.yml
+      - name: Set up Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.12"
 
+      - name: Download build artifacts
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
+        with:
+          name: dist-${{ github.sha }}
+          path: dist
+
+      - name: Export Homebrew tap pins
+        run: |
+          python scripts/export_homebrew_tap.py \
+            --runtime-lock requirements/runtime.lock \
+            --build-lock requirements/action.lock \
+            --checksums dist/SHA256SUMS.txt \
+            --output-dir homebrew-tap-export/trustcheck \
+            --tag "$GITHUB_REF_NAME" \
+            --source-repository "$GITHUB_REPOSITORY" \
+            --source-commit "$GITHUB_SHA" \
+            --extra-package setuptools-scm \
+            --extra-package wheel
+
+      - name: Require Homebrew tap token
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN || secrets.RELEASE_TOKEN }}
+        run: |
+          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
+            echo "Set HOMEBREW_TAP_TOKEN or RELEASE_TOKEN with contents:write access to Halfblood-Prince/homebrew-tap." >&2
+            exit 1
+          fi
+
+      - name: Check out Homebrew tap
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          repository: Halfblood-Prince/homebrew-tap
+          ref: main
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN || secrets.RELEASE_TOKEN }}
+          path: homebrew-tap
+          persist-credentials: true
+
+      - name: Commit Homebrew tap pins
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          mkdir -p homebrew-tap/trustcheck
+          cp homebrew-tap-export/trustcheck/runtime.lock homebrew-tap/trustcheck/runtime.lock
+          cp homebrew-tap-export/trustcheck/resources.rb homebrew-tap/trustcheck/resources.rb
+          cp homebrew-tap-export/trustcheck/release.json homebrew-tap/trustcheck/release.json
+
+          git -C homebrew-tap config user.name "github-actions[bot]"
+          git -C homebrew-tap config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C homebrew-tap add trustcheck
+          if git -C homebrew-tap diff --cached --quiet; then
+            echo "No Homebrew tap pin changes to commit."
+            exit 0
+          fi
+          git -C homebrew-tap commit -m "Update trustcheck Homebrew pins for ${RELEASE_TAG}"
+          git -C homebrew-tap push
+          {
+            echo "## Homebrew tap"
+            echo
+            echo "- Updated \`Halfblood-Prince/homebrew-tap\` trustcheck pin export for \`${RELEASE_TAG}\`."
+            echo "- Wrote \`trustcheck/runtime.lock\`, \`trustcheck/resources.rb\`, and \`trustcheck/release.json\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish-docker:
+    needs:
+      - coverage-build
+      - verify-tag
+    runs-on: ubuntu-latest
+    permissions:
+      attestations: write
+      contents: read
+      id-token: write
+      packages: write
+
+    steps:
+      - name: Check out tagged commit
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up QEMU for multi-platform builds
+        uses: docker/setup-qemu-action@96fe6ef7f33517b61c61be40b68a1882f3264fb8 # v4.2.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0 # v4.4.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Prepare Docker image metadata
+        id: docker_metadata
+        env:
+          ACTION_MAJOR_TAG: ${{ needs['verify-tag'].outputs.action_major_tag }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          release_version="${RELEASE_TAG#v}"
+          major_version="${ACTION_MAJOR_TAG#v}"
+          {
+            echo "tags<<EOF"
+            echo "${image}:${RELEASE_TAG}"
+            echo "${image}:${release_version}"
+            echo "${image}:${ACTION_MAJOR_TAG}"
+            echo "${image}:${major_version}"
+            echo "${image}:latest"
+            echo "EOF"
+            echo "labels<<EOF"
+            echo "org.opencontainers.image.title=Trustcheck"
+            echo "org.opencontainers.image.description=Package trust and provenance verification for PyPI consumers."
+            echo "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}"
+            echo "org.opencontainers.image.revision=${GITHUB_SHA}"
+            echo "org.opencontainers.image.version=${release_version}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and publish multi-platform Docker images
+        uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        with:
+          context: .
+          file: ./Dockerfile
+          push: true
+          platforms: linux/amd64,linux/arm64,linux/arm/v7
+          tags: ${{ steps.docker_metadata.outputs.tags }}
+          labels: ${{ steps.docker_metadata.outputs.labels }}
+          build-args: |
+            TRUSTCHECK_VERSION=${{ github.ref_name }}
+          provenance: mode=max
+          sbom: true
+
+  publish-github-release:
+    needs:
+      - coverage-build
+      - verify-tag
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+
+    steps:
       - name: Download build artifacts
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8
         with:
@@ -655,20 +1090,53 @@ jobs:
           append_body: true
           body: |
             Published from immutable commit `${{ github.sha }}`.
-            The release workflow publishes PyPI, GitHub Action, and Snap Store
-            distributions after shared tag verification, QA, matrix, and coverage builds.
+            The release workflow publishes PyPI, GitHub Action, Snap Store,
+            Homebrew tap pins, and GHCR Docker distributions after shared tag
+            verification, QA, matrix, and coverage builds.
 
             Release artifacts:
             - `dist/*`
             - `dist/SHA256SUMS.txt`
-            - `dist/trustcheck-sbom.json`
+            - `dist/*.cdx.json`
             - standalone `trustcheck-*-windows-x86_64.exe` with checksum
+            - unsigned `trustcheck-*-store.msix` for Microsoft Store submission
+            - GHCR Docker images for `linux/amd64`, `linux/arm64`, and `linux/arm/v7`
+
+            Verify the direct Windows executable before use:
+
+            ```powershell
+            Get-AuthenticodeSignature .\trustcheck-*-windows-x86_64.exe | Format-List
+            Get-FileHash .\trustcheck-*-windows-x86_64.exe -Algorithm SHA256
+            ```
+
+            The Authenticode status must be `Valid`, include a timestamp
+            certificate, and match the adjacent `.sha256` file. The Store signs
+            the MSIX during submission; the workflow tests its execution alias
+            with a disposable certificate before upload.
 
             GitHub Action:
             - Immutable: `uses: Halfblood-Prince/trustcheck@${{ github.ref_name }}`
             - Compatible major: `uses: Halfblood-Prince/trustcheck@${{ needs['verify-tag'].outputs.action_major_tag }}`
           files: |
             dist/*
+
+  publish-github-action:
+    needs:
+      - publish-github-release
+      - verify-tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Check out released action
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Validate action metadata
+        run: test -f action.yml
 
       - name: Publish moving major action tag
         env:
@@ -697,7 +1165,16 @@ jobs:
             operation="Created"
           fi
 
-          resolved_sha="$(gh api "$get_endpoint" --jq '.object.sha')"
+          resolved_sha=""
+          for attempt in {1..5}; do
+            resolved_sha="$(gh api "$get_endpoint" --jq '.object.sha')"
+            if [ "$resolved_sha" = "$GITHUB_SHA" ]; then
+              break
+            fi
+            if [ "$attempt" -lt 5 ]; then
+              sleep 2
+            fi
+          done
           if [ "$resolved_sha" != "$GITHUB_SHA" ]; then
             echo "${ACTION_MAJOR_TAG} resolved to ${resolved_sha}, expected ${GITHUB_SHA}." >&2
             exit 1
@@ -726,9 +1203,13 @@ jobs:
 
   upload-windows-executable:
     needs:
-      - windows-defender-scan
-      - publish-github-action
+      - windows-clean-install
+      - test-msix-installation
+      - publish-github-release
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
 
     steps:
       - name: Download Windows executable
@@ -750,6 +1231,9 @@ jobs:
   publish-snap:
     needs: snap-qa
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
 
     steps:
       - name: Download verified snap

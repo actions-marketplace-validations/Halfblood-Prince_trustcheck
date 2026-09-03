@@ -10,10 +10,11 @@ run in direct-pin mode
 independently instead of executing their build backends or requiring them to
 form one compatible environment.
 The corpus manifest lives at `benchmarks/corpus/corpus.json` and currently
-contains 133 package entries across comparable PyPI pins, marker and extra
-cases, private-index examples, lockfiles, VCS/editable requirements, hash-pinned
-requirements, intentionally malformed inputs, a complete-resolution workload,
-and a small provenance/artifact workload.
+contains 135 package entries across comparable PyPI pins, marker and extra
+cases, private-index examples, pip-tools, PEP 751, uv, Poetry, and PDM
+lockfiles, VCS/editable requirements, hash-pinned requirements, intentionally
+malformed inputs, a complete-resolution workload, and a small
+provenance/artifact workload.
 
 Only cases marked `compare_with_pip_audit` are included in timing and
 correctness samples. Non-comparable cases stay in the corpus so parser,
@@ -39,6 +40,13 @@ equivalent `pip-audit` operation.
 Trustcheck request counts come from report diagnostics. `pip-audit` does not
 expose an equivalent count, so its request fields are explicitly `null`.
 
+Malicious-package scoring calibration is separate security calibration work. The
+seed manifest at `benchmarks/corpus/malicious-calibration.json` is versioned and
+defines the required strata and metric contract, but it is marked
+`seed-unmeasured` until reviewed entries, per-rule precision/recall,
+false-positive rates, confidence intervals, and score-band performance are
+published.
+
 Run:
 
 ```bash
@@ -61,6 +69,7 @@ The latest raw result is committed at `benchmarks/results/latest.json` with a
 detached `latest.json.sig` verified by `benchmark-public-key.pem`. It records
 exact tool versions, OS, Python, cold/warm cache phases, timings, peak RSS,
 corpus hashes, and every advisory disagreement. Published tables require at
-least five warm samples per tool, complete signed truth coverage for every
-comparable package entry, and a recall gate of `1.0`. They report the
-measurements without making a blanket performance claim.
+least five warm samples per tool, a signed truth corpus with declared
+correctness gates, no truth-corpus regressions, and no one-sided advisory
+findings. They report the measurements without making a blanket performance
+claim.

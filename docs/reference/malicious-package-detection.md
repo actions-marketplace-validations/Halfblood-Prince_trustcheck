@@ -60,10 +60,58 @@ PE, ELF, and Mach-O members are structurally parsed for:
 Signature presence is not signature verification. Trustcheck does not
 disassemble, emulate, sandbox, or execute native code.
 
+## Bounded install analysis
+
+!!! warning "Experimental"
+
+    Bounded install analysis executes untrusted build and install hooks in a
+    constrained container. Treat it as behavior evidence from an installation
+    probe, not as proof that a package is safe.
+
+`--dynamic-analysis` is deliberately separate from the static archive, AST, and
+native-binary checks. It runs a sandboxed installation probe for downloaded
+artifacts in a disposable Docker container, so it is never enabled by default.
+
+The container is started with:
+
+- `--network none`
+- the host UID/GID on POSIX so mounted artifacts remain `0600`
+- dropped Linux capabilities and `no-new-privileges`
+- a read-only root filesystem plus a temporary `/tmp`
+- one CPU, a 10-second CPU ulimit, 512 MiB RAM, a 128-process limit, and a
+  30-second wall-clock timeout
+
+The runner records separate phases for archive validation, metadata
+preparation, wheel build, wheel installation, and skipped optional import or
+entry-point probes. Failures are classified as backend unavailable, metadata
+invalid, build failed, install hook failed, policy blocked, timed out,
+unsupported, inconclusive, or suspicious behavior when evidence supports it.
+
+Analyzer images are digest-pinned. Trustcheck-controlled image definitions live
+in `packaging/dynamic-analyzers/` and prebuild common backend wheels so analysis
+can run with `--no-index --find-links /opt/trustcheck/wheelhouse`. Pip build
+isolation remains enabled, so source distributions install their declared PEP
+517 backends from that offline wheelhouse instead of relying on globally
+installed image packages. `--dynamic-python` selects Python 3.11, 3.12, 3.13,
+or 3.14; profiles without a configured digest-pinned image fail as unsupported
+instead of silently reusing another Python version. `--dynamic-image` can supply
+an explicit digest-pinned image. Source builds do not default to a generic
+Python image without the prepared backend wheelhouse.
+
+Behavioral evidence is best-effort. The Python audit hook records child
+processes, executable paths, subprocess arguments, writes, attempted network
+connections, credential-path access, persistence-like paths, and environment
+changes where supported. It is evidence collection, not an unbypassable security
+boundary. Inconclusive analysis never counts as a clean pass.
+
 ## Scoring
 
-Findings have their own severity, confidence, and score. Confidence-weighted
-scores are combined with diminishing weight and capped at 100:
+Findings have their own severity, estimated confidence, rule version, estimated
+false-positive prior, and score. These values are rule metadata and estimates,
+not statistically validated measurements. The native JSON field is still named
+`false_positive_rate` for schema compatibility, but it is presented as an
+estimate until a measured calibration benchmark is published.
+Confidence-weighted scores are combined with diminishing weight and capped at 100:
 
 | Score | Level |
 | --- | --- |
@@ -76,6 +124,35 @@ scores are combined with diminishing weight and capped at 100:
 Scores of 25 or higher create the normal
 `malicious_package_heuristics` risk flag. Existing policy severity controls can
 therefore require review or block high-scoring results.
+
+Custom policy files can tune `malicious_package_thresholds` for aggregate
+`low`, `elevated`, `high`, and `critical` bands, and
+`malicious_rule_thresholds` for per-rule score contribution thresholds. For
+example, setting `"malicious_rule_thresholds": {"native_signature_absent": 100}`
+keeps unsigned native binaries in the report while preventing that weak signal
+from contributing to the aggregate score.
+
+## Evaluation status
+
+Trustcheck does not yet publish the reviewed artifacts or benchmark results
+needed to call these rates measured. The seed manifest at
+`benchmarks/corpus/malicious-calibration.json` defines the required versioned
+corpus strata and metric contract, and is deliberately marked
+`seed-unmeasured`.
+
+The next calibration step is to populate that corpus with:
+
+- known malicious PyPI releases
+- typo-squats and dependency-confusion cases
+- benign packages with native extensions
+- legitimate packages that use subprocesses, networking, obfuscation or
+  generated code, plugins, keyrings, custom installers, or build hooks
+- deliberately weird but harmless academic and development packages
+
+Once populated, the published benchmark must report per-rule precision, recall,
+false-positive rate, 95% confidence intervals, and score-band performance.
+Until then, Trustcheck treats every confidence value and false-positive number
+as an estimated rule prior, not an empirical measurement.
 
 ## Interpretation
 

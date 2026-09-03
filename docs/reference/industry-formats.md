@@ -8,7 +8,10 @@ documents:
 | `sarif` | SARIF 2.1.0 |
 | `cyclonedx-json` | CycloneDX 1.6 JSON |
 | `cyclonedx-xml` | CycloneDX 1.6 XML |
+| `cyclonedx-1.7-json` | CycloneDX 1.7 JSON |
+| `cyclonedx-1.7-xml` | CycloneDX 1.7 XML |
 | `spdx-json` | SPDX 2.3 JSON |
+| `spdx-3-json` | SPDX 3.0.1 JSON-LD |
 | `openvex` | OpenVEX 0.2.0 JSON |
 | `markdown` | Human-readable Markdown |
 
@@ -34,8 +37,9 @@ SARIF includes results for:
 - artifact verification diagnostics
 - artifacts without fully verified provenance
 - package scan failures
-- malicious-package heuristic findings with confidence, score, evidence, and
-  artifact-internal source locations
+- malicious-package heuristic findings with estimated confidence, estimated
+  false-positive priors, score, evidence, rule metadata, and artifact-internal
+  source locations
 
 Every result has a SHA-256 `trustcheck/v1` partial fingerprint derived from
 the finding category, package purl, stable finding identity, manifest name,
@@ -50,7 +54,10 @@ inspection uses the package release URL.
 ## CycloneDX
 
 CycloneDX JSON and XML use canonical `pkg:pypi` purls as component and
-dependency references. Components include trustcheck properties for:
+dependency references. The unversioned `cyclonedx-json` and `cyclonedx-xml`
+formats remain CycloneDX 1.6 for compatibility; `cyclonedx-1.7-json` and
+`cyclonedx-1.7-xml` opt in to the CycloneDX 1.7 schema and XML namespace.
+Components include trustcheck properties for:
 
 - recommendation and policy status
 - policy profile and violations
@@ -70,9 +77,10 @@ timestamps record generation time.
 
 ## SPDX
 
-SPDX output uses version 2.3 JSON. Root reports and inspected dependencies are
-packages connected with `DESCRIBES` and `DEPENDS_ON` relationships. Canonical
-purls are package-manager external references.
+SPDX output uses version 2.3 JSON for the compatibility `spdx-json` format and
+SPDX 3.0.1 JSON-LD for the opt-in `spdx-3-json` format. Root reports and
+inspected dependencies are packages connected with `DESCRIBES`/`dependsOn`
+relationships. Canonical purls are package-manager external references.
 
 SPDX 2.3 does not define CycloneDX-style arbitrary properties, so trustcheck
 evidence is represented through package comments and document annotations.
@@ -101,13 +109,19 @@ SARIF, CycloneDX, SPDX, and Markdown preserve that evidence.
 ## Heuristic labeling
 
 Every exported malicious-package indicator is labeled as heuristic and carries
-the disclaimer that it is not proof of malware. SARIF emits dedicated
-`TC-HEURISTIC-*` rules and stable fingerprints. Artifact source findings use
-locations such as `package.whl!/module.py` with a best-effort line number.
+the disclaimer that it is not proof of malware. False-positive values are
+exported as estimated priors, not measured rates; SARIF and SBOM property
+payloads include a calibration-status marker for that value. SARIF emits
+dedicated `TC-HEURISTIC-*` rules and stable fingerprints. Artifact source
+findings use locations such as `package.whl!/module.py` with a best-effort line
+number.
 
 ## Stability
 
 - SARIF fingerprints are stable across runs and checkout directories.
+- The scheduled `SARIF integration` workflow generates a deliberately
+  vulnerable fixture twice, validates identical fingerprints, and performs a
+  real upload to GitHub code scanning under a dedicated category.
 - CycloneDX serial numbers, SPDX namespaces, OpenVEX document IDs, package
   purls, and statement IDs are deterministic for equivalent evidence.
 - Generation timestamps are intentionally current and are not identity inputs.
